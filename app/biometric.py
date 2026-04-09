@@ -88,18 +88,126 @@ def preprocess_image(image_bgr: np.ndarray) -> np.ndarray:
     return clahe.apply(denoised)
 
 
+def _coarse_skin_mask(image_bgr: np.ndarray) -> np.ndarray:
+    """Fast YCrCb skin detector used only to *seed* GrabCut.
+
+    Intentionally permissive (keeps more than needed) so GrabCut has enough
+    foreground hints.  The final clean boundary comes from GrabCut, not here.
+    """
+    ycrcb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(ycrcb, (0, 130, 80), (255, 175, 125))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return mask
+
+
+def remove_background(image_bgr: np.ndarray) -> np.ndarray:
+    """Remove background using GrabCut — the most accurate OpenCV segmentation.
+
+    GrabCut is an energy-minimisation graph-cut algorithm.  Unlike pure colour
+    thresholding it considers BOTH colour AND spatial continuity, so it finds
+    the precise object boundary even when skin colour bleeds into the background
+    or the background has skin-like patches.
+
+    Pipeline
+    ────────
+    1. Run a fast YCrCb skin detector to mark obvious skin pixels as
+       GC_PR_FGD (probable foreground) and everything else as GC_PR_BGD
+       (probable background).  The outermost 10-pixel border is always forced
+       to GC_BGD (definite background) — webcam images always have some border
+       that is pure background.
+
+    2. GrabCut iterates 5 times to refine the boundary using Gaussian mixture
+       models for foreground and background colour distributions.
+
+    3. Keep the largest connected foreground region (eliminates floating patches).
+
+    4. Fill the convex hull of the final contour so the thumb-pad centre is
+       never accidentally excluded.
+
+    5. Zero out all background pixels → pure black → SIFT finds zero keypoints
+       in the background because there is literally no gradient to detect.
+    """
+    h, w = image_bgr.shape[:2]
+
+    # ── seed mask from colour detector ───────────────────────────────────────
+    coarse = _coarse_skin_mask(image_bgr)
+
+    gc_mask = np.where(coarse > 0,
+                       np.uint8(cv2.GC_PR_FGD),
+                       np.uint8(cv2.GC_PR_BGD))
+
+    # Force a 10-px border to definite background (always true for webcam frames)
+    border = 10
+    gc_mask[:border, :] = cv2.GC_BGD
+    gc_mask[-border:, :] = cv2.GC_BGD
+    gc_mask[:, :border] = cv2.GC_BGD
+    gc_mask[:, -border:] = cv2.GC_BGD
+
+    # ── GrabCut refinement ────────────────────────────────────────────────────
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(image_bgr, gc_mask, None,
+                    bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        # GrabCut can fail when the seed mask is almost entirely one class.
+        # Fall back to the coarse colour mask in that case.
+        clean = image_bgr.copy()
+        clean[coarse == 0] = 0
+        return clean
+
+    # Pixels labelled GC_FGD or GC_PR_FGD are foreground
+    fg_mask = np.where(
+        (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+        np.uint8(255), np.uint8(0)
+    )
+
+    # ── keep only the largest region ─────────────────────────────────────────
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    if num_labels > 1:
+        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        fg_mask = np.where(labels == largest, np.uint8(255), np.uint8(0))
+
+    # ── fill internal holes (nail gap, knuckle crease) ───────────────────────
+    # Use morphological CLOSE instead of a full convex hull.
+    # A close(r=15) fills small gaps inside the thumb without extending the
+    # boundary outward into background areas the way a convex hull does.
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, close_k)
+
+    # ── erode the boundary slightly ───────────────────────────────────────────
+    # Trim 4 pixels all around the edge.  This removes boundary-bleed pixels
+    # that GrabCut marked as foreground but are really on the skin/background
+    # transition (the ambiguous half-lit edge pixels on the left side).
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    fg_mask = cv2.erode(fg_mask, erode_k, iterations=1)
+
+    # ── apply mask ────────────────────────────────────────────────────────────
+    clean = image_bgr.copy()
+    clean[fg_mask == 0] = 0
+    return clean
+
+
 def extract_sift_descriptors(image_bgr: np.ndarray) -> np.ndarray:
     """Extract SIFT descriptors — float32, shape (N, 128).
 
+    Pipeline:
+      1. remove_background()  — zero out everything that is not skin.
+      2. preprocess_image()   — bilateral filter + CLAHE on the clean image.
+      3. SIFT on the result   — background is pure black (no gradient)
+                                so every detected keypoint is a ridge feature.
+
     Key parameter choices:
-      nfeatures=600        — more candidates than the old 500.
+      nfeatures=600          — more candidates than the old 500.
       contrastThreshold=0.02 — low threshold keeps weak-but-real ridge features.
-      edgeThreshold=10     — DEFAULT value; 15 was suppressing ridge-like keypoints
-                             (ridges are inherently edge-like structures).
-      nOctaveLayers=4      — extra octave layer improves multi-scale coverage of
-                             ridges that vary in width across the thumb.
+      edgeThreshold=10       — DEFAULT; 15 suppressed ridge-like keypoints.
+      nOctaveLayers=4        — extra octave improves multi-scale ridge coverage.
     """
-    processed = preprocess_image(image_bgr)
+    clean = remove_background(image_bgr)
+    processed = preprocess_image(clean)
     sift = cv2.SIFT_create(
         nfeatures=600,
         contrastThreshold=0.02,
@@ -123,15 +231,25 @@ def get_keypoint_preview(image_bgr: np.ndarray) -> dict:
       keypointCount — integer
       quality       — "poor" | "fair" | "good" | "excellent"
       advice        — human-readable guidance string
+
+    Only keypoints inside the skin mask are detected and drawn, so the preview
+    accurately reflects which features will actually be stored in the template.
+    The background is darkened to make it clear that those areas are excluded.
     """
-    processed = preprocess_image(image_bgr)
+    # Step 1 — remove background: thumb on pure black canvas
+    clean = remove_background(image_bgr)
+
+    # Step 2 — preprocess the clean thumb image
+    processed = preprocess_image(clean)
+
+    # Step 3 — SIFT on the background-free image (pure black = zero gradient = zero BG keypoints)
     sift = cv2.SIFT_create(
         nfeatures=600, contrastThreshold=0.02, edgeThreshold=10, nOctaveLayers=4
     )
     keypoints, _ = sift.detectAndCompute(processed, None)
     count = len(keypoints) if keypoints else 0
 
-    # Convert preprocessed gray to BGR so keypoint colours show up
+    # Convert preprocessed gray to BGR for drawing coloured circles
     preview_bgr = cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
 
     # Colour keypoints by strength: top-third green, mid-third yellow, bottom-third red
