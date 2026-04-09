@@ -55,6 +55,7 @@ def preview():
 
 @app.post("/enroll")
 def enroll():
+    import traceback
     payload = request.get_json(silent=True) or {}
     user_id = payload.get("userId")
     mode = payload.get("mode")
@@ -67,8 +68,10 @@ def enroll():
         result = enroll_user(db, user_id=user_id, mode=mode, images=images)
         return jsonify(result), 200
     except ValueError as exc:
+        app.logger.error("ENROLL ValueError:\n%s", traceback.format_exc())
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
+        app.logger.error("ENROLL Exception:\n%s", traceback.format_exc())
         return jsonify({"error": f"Internal error: {exc}"}), 500
 
 
@@ -91,8 +94,12 @@ def verify():
             result = identify_user(db, mode=mode, images=images)
         return jsonify(result), 200
     except ValueError as exc:
+        import traceback
+        app.logger.error("VERIFY ValueError:\n%s", traceback.format_exc())
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
+        import traceback
+        app.logger.error("VERIFY Exception:\n%s", traceback.format_exc())
         return jsonify({"error": f"Internal error: {exc}"}), 500
 
 

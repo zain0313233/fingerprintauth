@@ -135,9 +135,11 @@ def remove_background(image_bgr: np.ndarray) -> np.ndarray:
     # ── seed mask from colour detector ───────────────────────────────────────
     coarse = _coarse_skin_mask(image_bgr)
 
-    gc_mask = np.where(coarse > 0,
-                       np.uint8(cv2.GC_PR_FGD),
-                       np.uint8(cv2.GC_PR_BGD))
+    # np.full + boolean indexing guarantees a C-contiguous uint8 array.
+    # np.where with scalar arguments can return a non-contiguous view which
+    # causes cv2.grabCut to raise "buffer size must be a multiple of element size".
+    gc_mask = np.full(coarse.shape, cv2.GC_PR_BGD, dtype=np.uint8)
+    gc_mask[coarse > 0] = cv2.GC_PR_FGD
 
     # Force a 10-px border to definite background (always true for webcam frames)
     border = 10
@@ -152,8 +154,9 @@ def remove_background(image_bgr: np.ndarray) -> np.ndarray:
     try:
         cv2.grabCut(image_bgr, gc_mask, None,
                     bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
-    except cv2.error:
-        # GrabCut can fail when the seed mask is almost entirely one class.
+    except Exception:
+        # GrabCut can fail when the seed mask is almost entirely one class,
+        # or when the image has unusual dimensions/dtype.
         # Fall back to the coarse colour mask in that case.
         clean = image_bgr.copy()
         clean[coarse == 0] = 0
@@ -171,19 +174,11 @@ def remove_background(image_bgr: np.ndarray) -> np.ndarray:
         largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         fg_mask = np.where(labels == largest, np.uint8(255), np.uint8(0))
 
-    # ── fill internal holes (nail gap, knuckle crease) ───────────────────────
-    # Use morphological CLOSE instead of a full convex hull.
-    # A close(r=15) fills small gaps inside the thumb without extending the
-    # boundary outward into background areas the way a convex hull does.
-    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, close_k)
-
-    # ── erode the boundary slightly ───────────────────────────────────────────
-    # Trim 4 pixels all around the edge.  This removes boundary-bleed pixels
-    # that GrabCut marked as foreground but are really on the skin/background
-    # transition (the ambiguous half-lit edge pixels on the left side).
-    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    fg_mask = cv2.erode(fg_mask, erode_k, iterations=1)
+    # ── convex hull fill ──────────────────────────────────────────────────────
+    contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        hull = cv2.convexHull(max(contours, key=cv2.contourArea))
+        cv2.drawContours(fg_mask, [hull], -1, 255, thickness=cv2.FILLED)
 
     # ── apply mask ────────────────────────────────────────────────────────────
     clean = image_bgr.copy()
@@ -347,11 +342,21 @@ def decode_descriptors(descriptor_b64: str, rows: int, cols: int) -> np.ndarray:
     Auto-detects type by column count:
       cols == 32  → legacy ORB (uint8)
       cols == 128 → SIFT     (float32)
+
+    Raises a clear ValueError if the stored bytes don't match the saved
+    rows/cols — which can happen if a template was enrolled with an older
+    version of the code. Re-enrolling the user fixes it.
     """
     raw = base64.b64decode(descriptor_b64.encode("utf-8"))
-    if cols == 32:
-        return np.frombuffer(raw, dtype=np.uint8).reshape(rows, cols)
-    return np.frombuffer(raw, dtype=np.float32).reshape(rows, cols)
+    dtype = np.uint8 if cols == 32 else np.float32
+    expected = rows * cols * np.dtype(dtype).itemsize
+    if len(raw) != expected:
+        raise ValueError(
+            f"Stored template is corrupted or outdated "
+            f"(expected {expected} bytes for {rows}×{cols} {dtype.__name__}, "
+            f"got {len(raw)} bytes). Please re-enroll this user."
+        )
+    return np.frombuffer(raw, dtype=dtype).reshape(rows, cols)
 
 
 def compute_match_score(query_des: np.ndarray, enrolled_des: np.ndarray) -> Dict[str, float]:
