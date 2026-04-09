@@ -1,0 +1,41 @@
+# ── Secrets — NEVER commit these ──────────────────────────────────────────────
+.env
+*-firebase-adminsdk-*.json
+serviceAccountKey.json
+*.pem
+*.p12
+
+# ── Python ────────────────────────────────────────────────────────────────────
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+*.egg
+.Python
+
+# ── Pytest / coverage ─────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── OS ────────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+
+# ── Docker ───────────────────────────────────────────────────────────────────
+# (keep Dockerfile and docker-compose.yml tracked)

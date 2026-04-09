@@ -1,0 +1,8 @@
+# Use Python 3.12 or 3.13. Python 3.14 has no numpy/opencv wheels on Windows yet.
+flask
+firebase-admin
+opencv-python
+numpy>=1.26,<3
+python-dotenv
+requests
+mediapipe

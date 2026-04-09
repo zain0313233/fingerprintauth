@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets — never bake into image
+.env
+*-firebase-adminsdk-*.json
+serviceAccountKey.json
+
+# Dev / CI noise
+.git/
+.gitignore
+.vscode/
+.idea/
+*.log
+README.md
+client_test.py
