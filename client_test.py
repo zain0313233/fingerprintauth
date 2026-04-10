@@ -7,11 +7,9 @@ from typing import Dict
 import requests
 
 MODE_PARTS = {
-    "thumb_only": ["right_thumb"],
-    "both_thumbs": ["right_thumb", "left_thumb"],
-    "full_hand": ["right_thumb", "left_thumb", "right_hand", "left_hand"],
-    "face_only": ["face"],
-    "thumb_and_face": ["right_thumb", "face"],
+    "thumb_only":   ["right_thumb"],
+    "both_thumbs":  ["right_thumb", "left_thumb"],
+    "four_fingers": ["right_fingers", "left_fingers"],
 }
 
 
@@ -62,13 +60,7 @@ def main():
     parser.add_argument(
         "--mode",
         required=True,
-        choices=[
-            "thumb_only",
-            "both_thumbs",
-            "full_hand",
-            "face_only",
-            "thumb_and_face",
-        ],
+        choices=["thumb_only", "both_thumbs", "four_fingers"],
         help="Biometric mode.",
     )
     parser.add_argument(

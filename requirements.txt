@@ -6,3 +6,4 @@ numpy>=1.26,<3
 python-dotenv
 requests
 mediapipe
+scikit-image

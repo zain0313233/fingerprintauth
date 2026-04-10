@@ -173,9 +173,24 @@
     .pm-badge.fair      { background: #2e2000; color: #f59f00; border: 1px solid #f59f00; }
     .pm-badge.poor      { background: #2e0c0c; color: #ff6b6b; border: 1px solid #ff6b6b; }
     .pm-badge.error     { background: #2e0c0c; color: #ff6b6b; border: 1px solid #ff6b6b; }
+    .pm-badge.matched   { background: #0d2e1c; color: #2fb344; border: 1px solid #2fb344; }
+    .pm-badge.nomatch   { background: #2e0c0c; color: #ff6b6b; border: 1px solid #ff6b6b; }
     .pm-legend { font-size: 0.72rem; color: var(--muted); margin-bottom: 0.85rem; line-height: 1.6; }
     .pm-legend span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
     .pm-actions { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+    /* Verify result header inside the modal */
+    .vr-header {
+      display: flex; align-items: center; gap: 0.75rem;
+      padding: 0.75rem 1rem; border-radius: 10px; margin-bottom: 1rem;
+    }
+    .vr-header.auth   { background: #0b2e18; border: 1px solid #2fb344; }
+    .vr-header.reject { background: #2e0c0c; border: 1px solid #ff4444; }
+    .vr-icon  { font-size: 2rem; line-height: 1; }
+    .vr-label { font-size: 1.05rem; font-weight: 700; letter-spacing: 0.04em; }
+    .vr-header.auth   .vr-label { color: #2fb344; }
+    .vr-header.reject .vr-label { color: #ff6b6b; }
+    .vr-meta  { font-size: 0.75rem; color: var(--muted); margin-top: 0.15rem; }
+    .pm-score-row { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.25rem; }
   </style>
 </head>
 <body>
@@ -192,10 +207,8 @@
     <label for="mode">Mode</label>
     <select id="mode">
       <option value="thumb_only">Thumb only (right thumb)</option>
-      <option value="both_thumbs">Both thumbs</option>
-      <option value="full_hand">Full hand (both thumbs + both hands)</option>
-      <option value="face_only">Face only (OpenCV face patch embedding)</option>
-      <option value="thumb_and_face">Thumb + face (two factors)</option>
+      <option value="both_thumbs">Both thumbs (right + left)</option>
+      <option value="four_fingers">Four fingers — both hands (slap scan)</option>
     </select>
 
     <p class="step" id="stepLabel">Select mode, then capture each part.</p>
@@ -235,25 +248,31 @@
     <p id="status"></p>
   </div>
 
-  <!-- Keypoint preview modal -->
+  <!-- Minutiae preview modal — used for both enroll preview and verify result -->
   <div id="previewModal" role="dialog" aria-modal="true" aria-labelledby="pmTitle">
     <div class="pm-card">
-      <h2 id="pmTitle">Ridge Feature Preview</h2>
-      <p class="pm-sub">
-        Green circles = strong ridge features &nbsp;|&nbsp;
-        Orange circles = medium &nbsp;|&nbsp;
-        Red circles = weak.
-        More dense green circles = better biometric quality.
-      </p>
-      <div class="pm-legend">
-        <span style="background:#1edc50"></span> Strong (bifurcation / ridge ending)&nbsp;&nbsp;
-        <span style="background:#ffaa1e"></span> Medium&nbsp;&nbsp;
-        <span style="background:#ff4444"></span> Weak (may not match reliably)
+      <!-- Enroll-mode header (hidden in verify mode) -->
+      <div id="pmEnrollHeader">
+        <h2 id="pmTitle">Minutiae Preview</h2>
+        <p class="pm-sub">
+          Green circles = bifurcation (Y-junction) &nbsp;|&nbsp;
+          Orange circles = ridge ending. &nbsp;
+          More dots = better biometric quality.
+        </p>
+        <div class="pm-legend">
+          <span style="background:#1edc50"></span> Bifurcation (Y-junction)&nbsp;&nbsp;
+          <span style="background:#ffaa1e"></span> Ridge ending&nbsp;&nbsp;
+        </div>
       </div>
+      <!-- Verify-mode result header (hidden in enroll mode) -->
+      <div id="pmVerifyHeader" style="display:none"></div>
+
       <div class="pm-slots" id="pmSlots"></div>
+
       <div class="pm-actions">
-        <button type="button" class="success" id="pmConfirm">Confirm &amp; Enroll</button>
+        <button type="button" class="success"   id="pmConfirm">Confirm &amp; Enroll</button>
         <button type="button" class="secondary" id="pmRetake">Retake</button>
+        <button type="button" class="secondary" id="pmClose" style="display:none">Close</button>
       </div>
     </div>
   </div>
@@ -261,19 +280,16 @@
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
   <script>
     const REQUIRED_BY_MODE = {
-      thumb_only: ["right_thumb"],
-      both_thumbs: ["right_thumb", "left_thumb"],
-      full_hand: ["right_thumb", "left_thumb", "right_hand", "left_hand"],
-      face_only: ["face"],
-      thumb_and_face: ["right_thumb", "face"],
+      thumb_only:   ["right_thumb"],
+      both_thumbs:  ["right_thumb", "left_thumb"],
+      four_fingers: ["right_fingers", "left_fingers"],
     };
 
     const PART_LABELS = {
-      right_thumb: "Right thumb",
-      left_thumb: "Left thumb",
-      right_hand: "Right hand",
-      left_hand: "Left hand",
-      face: "Face (look straight at camera)",
+      right_thumb:   "Right thumb",
+      left_thumb:    "Left thumb",
+      right_fingers: "Right hand — 4 fingers flat (index → pinky)",
+      left_fingers:  "Left hand — 4 fingers flat (index → pinky)",
     };
 
     /** Firestore/API still use keys like right_thumb; labels here avoid misleading “left vs right” in thumb_only. */
@@ -351,9 +367,10 @@
     }
 
     function roiSpecForPart(part) {
-      if (part === "face") return { x: 0.28, y: 0.14, w: 0.44, h: 0.62 };
-      if (part.includes("hand")) return { x: 0.16, y: 0.14, w: 0.68, h: 0.72 };
-      return { x: 0.33, y: 0.2, w: 0.34, h: 0.62 }; // thumb
+      // Four-finger slap: wide landscape box so all 4 fingers fit side by side.
+      if (part.includes("fingers")) return { x: 0.08, y: 0.18, w: 0.84, h: 0.64 };
+      // Single thumb: narrow portrait box.
+      return { x: 0.33, y: 0.18, w: 0.34, h: 0.64 };
     }
 
     function currentRoiPx() {
@@ -875,7 +892,7 @@
       const userId = userIdEl.value.trim();
       if (!userId) { setStatus("Enter User ID.", "err"); return; }
 
-      setStatus("Analysing ridge features — please wait…");
+      setStatus("Extracting minutiae — please wait…");
       btnEnroll.disabled = true;
 
       try {
@@ -899,7 +916,7 @@
               : `<div style="height:120px;display:flex;align-items:center;justify-content:center;color:#ff6b6b;font-size:0.8rem">No preview</div>`) +
             `<div class="pm-info">
               <strong>${displayPartLabel(part)}</strong>
-              <span class="pm-badge ${q}">${qualityIcon(q)} ${q.toUpperCase()} &mdash; ${p.keypointCount || 0} keypoints</span>
+              <span class="pm-badge ${q}">${qualityIcon(q)} ${q.toUpperCase()} &mdash; ${p.keypointCount || 0} minutiae</span>
               <span>${p.advice || "No data."}</span>
             </div>`;
           pmSlotsEl.appendChild(div);
@@ -922,20 +939,100 @@
     });
 
     btnVerify.addEventListener("click", async () => {
-      setStatus("Verifying…");
+      setStatus("Verifying — extracting minutiae…");
+      btnVerify.disabled = true;
       try {
         const userId = userIdEl.value.trim();
-        const body = {
-          mode: modeEl.value,
-          images: { ...captured },
-        };
+        const body = { mode: modeEl.value, images: { ...captured } };
         if (userId) body.userId = userId;
+
         const res = await postJson("/verify", body);
-        const cls = res.authorized ? (res.ambiguous ? "err" : "ok") : "err";
-        setStatus(JSON.stringify(res, null, 2), cls);
+        const authorized = !!res.authorized;
+        const ambiguous  = !!res.ambiguous;
+
+        // ── Build verify-result modal ─────────────────────────────────────
+        // Switch modal to "verify mode": hide enroll header/buttons, show verify ones
+        document.getElementById("pmEnrollHeader").style.display = "none";
+        document.getElementById("pmConfirm").style.display      = "none";
+        document.getElementById("pmRetake").style.display       = "none";
+        document.getElementById("pmClose").style.display        = "inline-flex";
+
+        // Big AUTHORIZED / REJECTED header
+        const vrDiv = document.getElementById("pmVerifyHeader");
+        vrDiv.style.display = "block";
+        let vrClass, vrIcon, vrLabel, vrMeta;
+        if (authorized && !ambiguous) {
+          vrClass = "auth";   vrIcon = "✓";
+          vrLabel = "AUTHORIZED";
+          vrMeta  = res.userId
+            ? `User: ${res.userId}  ·  Mode: ${res.mode || body.mode}`
+            : `Mode: ${res.mode || body.mode}`;
+        } else {
+          vrClass = "reject"; vrIcon = "✗";
+          vrLabel = ambiguous ? "AMBIGUOUS" : "REJECTED";
+          vrMeta  = res.reason || (ambiguous ? "Multiple candidates — be more specific." : "Fingerprint did not match.");
+        }
+        vrDiv.innerHTML = `
+          <div class="vr-header ${vrClass}">
+            <span class="vr-icon">${vrIcon}</span>
+            <div>
+              <div class="vr-label">${vrLabel}</div>
+              <div class="vr-meta">${vrMeta}</div>
+            </div>
+          </div>`;
+
+        // Per-slot minutiae images with match details
+        const previews    = res.previews    || {};
+        const matchDetail = res.matchDetails || {};
+        pmSlotsEl.innerHTML = "";
+        for (const part of currentParts()) {
+          const p  = previews[part]    || {};
+          const md = matchDetail[part] || {};
+          const matched   = !!md.matched;
+          const inliers   = md.goodMatches   ?? md.good_matches ?? "—";
+          const enrolled  = md.enrolledCount ?? "—";
+          const score     = md.matchRatio    != null ? (md.matchRatio * 100).toFixed(1) + "%" : "—";
+          const badgeCls  = matched ? "matched" : "nomatch";
+          const badgeTxt  = matched ? "✓ MATCHED" : "✗ NO MATCH";
+
+          const div = document.createElement("div");
+          div.className = "pm-slot";
+          div.innerHTML =
+            (p.previewImage
+              ? `<img src="data:image/jpeg;base64,${p.previewImage}" alt="${part} minutiae" />`
+              : `<div style="height:120px;display:flex;align-items:center;justify-content:center;color:#ff6b6b;font-size:0.8rem">No preview</div>`) +
+            `<div class="pm-info">
+              <strong>${displayPartLabel(part)}</strong>
+              <div class="pm-score-row">
+                <span class="pm-badge ${badgeCls}">${badgeTxt}</span>
+                <span class="pm-badge ${p.quality || 'fair'}">${p.keypointCount || 0} minutiae</span>
+              </div>
+              <span>Score: <b>${score}</b> &nbsp;·&nbsp; Inliers: <b>${inliers}</b> / ${enrolled}</span>
+              <span style="margin-top:0.2rem">${p.advice || ""}</span>
+            </div>`;
+          pmSlotsEl.appendChild(div);
+        }
+
+        const statusCls = authorized && !ambiguous ? "ok" : "err";
+        setStatus(vrLabel + (res.userId ? " — " + res.userId : ""), statusCls);
+        previewModal.classList.add("open");
+
       } catch (e) {
-        setStatus(String(e.message || e), "err");
+        setStatus("Verify failed: " + String(e.message || e), "err");
+      } finally {
+        btnVerify.disabled = false;
       }
+    });
+
+    // Close button — resets modal back to enroll mode for next use
+    document.getElementById("pmClose").addEventListener("click", () => {
+      previewModal.classList.remove("open");
+      // Restore modal to enroll-mode defaults for next enroll preview
+      document.getElementById("pmEnrollHeader").style.display = "block";
+      document.getElementById("pmVerifyHeader").style.display = "none";
+      document.getElementById("pmConfirm").style.display      = "inline-flex";
+      document.getElementById("pmRetake").style.display       = "inline-flex";
+      document.getElementById("pmClose").style.display        = "none";
     });
 
     updateStep();

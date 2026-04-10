@@ -488,6 +488,18 @@ def validate_part_image(part: str, image_bgr: np.ndarray) -> None:
             raise ValueError(f"{part} slot rejected: thumb area not visible enough.")
         if edge < 0.008:
             raise ValueError(f"{part} slot rejected: image too flat/blurred for thumb.")
+    elif "fingers" in part:
+        # Four-finger slap — 4 fingers flat side by side. More skin than a single thumb.
+        if skin < 0.10:
+            raise ValueError(
+                f"{part} slot rejected: fingers not visible. "
+                "Lay all 4 fingers flat, fill the frame, bright light."
+            )
+        if edge < 0.006:
+            raise ValueError(
+                f"{part} slot rejected: image too blurred for finger ridges. "
+                "Hold very still and ensure fingers are in sharp focus."
+            )
     elif "hand" in part:
         if skin < 0.10:
             raise ValueError(f"{part} slot rejected: hand area not visible enough.")
