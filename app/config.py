@@ -24,7 +24,7 @@ GABOR_COSINE_MIN = float(os.getenv("GABOR_COSINE_MIN", "0.52"))
 # Minutiae RANSAC match score threshold  (inliers / min(|Q|,|E|)).
 # Genuine webcam pairs score 0.30–0.70;  impostors score < 0.10.
 # Lower this (e.g. 0.25) if too many false rejects on blurry captures.
-MINUTIAE_MATCH_THRESHOLD = float(os.getenv("MINUTIAE_MATCH_THRESHOLD", "0.30"))
+MINUTIAE_MATCH_THRESHOLD = float(os.getenv("MINUTIAE_MATCH_THRESHOLD", "0.22"))
 HAND_SIDE_ENFORCEMENT = os.getenv("HAND_SIDE_ENFORCEMENT", "1").lower() in (
     "1",
     "true",

@@ -54,19 +54,19 @@ TYPE_ENDING = 1
 TYPE_BIFUR  = 2
 
 # ── Pipeline hyper-parameters ─────────────────────────────────────────────────
-_BINARIZE_BLOCK  = 25    # adaptive-threshold block size (px); covers ~3 ridges
-_BINARIZE_C      = 7     # constant subtracted from block mean
+_BINARIZE_BLOCK  = 21    # adaptive-threshold block size (px); smaller = finer local adapt
+_BINARIZE_C      = 5     # constant subtracted from block mean (lower = keep more ridges)
 
-_MIN_RIDGE_LEN   = 10    # skeleton px before a terminus is considered genuine
-_BORDER_MARGIN   = 22    # px from image/mask edge to exclude minutiae
-_MIN_DIST        = 8.0   # px; closer minutiae are de-duplicated (keep first)
+_MIN_RIDGE_LEN   = 8     # skeleton px before a terminus is considered genuine
+_BORDER_MARGIN   = 20    # px from image/mask edge to exclude minutiae
+_MIN_DIST        = 7.0   # px; closer minutiae are de-duplicated (keep first)
 _MAX_MINUTIAE    = 100   # cap per template (quality-ranked)
 _MIN_MINUTIAE    = 8     # if fewer than this, raise an error
 
 # ── RANSAC matching parameters ────────────────────────────────────────────────
-_RANSAC_ITER     = 500
-_INLIER_DIST     = 14.0  # px
-_INLIER_ANGLE    = 0.38  # rad  (≈ 22°)
+_RANSAC_ITER     = 800   # more iterations → more reliable score on webcam images
+_INLIER_DIST     = 16.0  # px  (slightly larger tolerance for webcam placement variation)
+_INLIER_ANGLE    = 0.45  # rad (≈ 26°, tolerates slight ridge detection angle noise)
 
 # ── Template width ─────────────────────────────────────────────────────────────
 _COLS = 4   # [x, y, angle, type]

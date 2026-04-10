@@ -964,8 +964,9 @@
         if (authorized && !ambiguous) {
           vrClass = "auth";   vrIcon = "✓";
           vrLabel = "AUTHORIZED";
-          vrMeta  = res.userId
-            ? `User: ${res.userId}  ·  Mode: ${res.mode || body.mode}`
+          const matchedUser = res.userId || res.matchedUserId || null;
+          vrMeta  = matchedUser
+            ? `User: ${matchedUser}  ·  Mode: ${res.mode || body.mode}`
             : `Mode: ${res.mode || body.mode}`;
         } else {
           vrClass = "reject"; vrIcon = "✗";
@@ -982,8 +983,9 @@
           </div>`;
 
         // Per-slot minutiae images with match details
-        const previews    = res.previews    || {};
-        const matchDetail = res.matchDetails || {};
+        const previews    = res.previews || {};
+        // Backend key is "details" (not "matchDetails")
+        const matchDetail = res.details || res.matchDetails || {};
         pmSlotsEl.innerHTML = "";
         for (const part of currentParts()) {
           const p  = previews[part]    || {};
