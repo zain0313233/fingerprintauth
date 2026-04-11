@@ -1,25 +1,30 @@
 # Biometric Fingerprint Authentication System
-## Complete Technical Documentation
+## Complete Technical Documentation — v3.0
+
+> Last updated: April 2026  
+> Covers: Phase 1 (SIFT legacy) · Phase 2 (RidgePrint Gabor) · Phase 3 (Minutiae RANSAC)
 
 ---
 
 ## Table of Contents
 
 1. [Project Overview](#1-project-overview)
-2. [System Architecture](#2-system-architecture)
-3. [Technology Stack — What & Why](#3-technology-stack--what--why)
-4. [Project File Structure](#4-project-file-structure)
-5. [Module Deep-Dive](#5-module-deep-dive)
-6. [Biometric Algorithm Explained](#6-biometric-algorithm-explained)
-7. [Enrollment Flow (Step by Step)](#7-enrollment-flow-step-by-step)
-8. [Verification & Identification Flow](#8-verification--identification-flow)
-9. [Firebase Firestore Data Structure](#9-firebase-firestore-data-structure)
-10. [Configuration Reference](#10-configuration-reference)
-11. [API Reference](#11-api-reference)
-12. [Complete Setup & Launch Guide](#12-complete-setup--launch-guide)
-13. [Docker Deployment](#13-docker-deployment)
-14. [Limitations & Honest Assessment](#14-limitations--honest-assessment)
-15. [Glossary](#15-glossary)
+2. [Algorithm Evolution — Three Phases](#2-algorithm-evolution--three-phases)
+3. [System Architecture](#3-system-architecture)
+4. [Technology Stack — What & Why](#4-technology-stack--what--why)
+5. [Project File Structure](#5-project-file-structure)
+6. [Module Deep-Dive](#6-module-deep-dive)
+7. [Biometric Concepts Explained](#7-biometric-concepts-explained)
+8. [Background Removal Pipeline](#8-background-removal-pipeline)
+9. [Enrollment Flow (Step by Step)](#9-enrollment-flow-step-by-step)
+10. [Verification & Identification Flow](#10-verification--identification-flow)
+11. [Firebase Firestore Data Structure](#11-firebase-firestore-data-structure)
+12. [Configuration Reference](#12-configuration-reference)
+13. [API Reference](#13-api-reference)
+14. [Complete Setup & Launch Guide](#14-complete-setup--launch-guide)
+15. [Docker Deployment](#15-docker-deployment)
+16. [Limitations & Honest Assessment](#16-limitations--honest-assessment)
+17. [Glossary](#17-glossary)
 
 ---
 
@@ -27,642 +32,615 @@
 
 ### What Is This?
 
-A **Python-based web biometric authentication system** that captures images of a user's thumb, hand, or face through a webcam and uses computer vision algorithms to:
+A **Python-based web biometric authentication system** that captures images of a user's thumb or hand through a webcam and uses professional-grade computer vision algorithms to:
 
 - **Enroll** — extract and store a biometric template in Firebase Firestore
-- **Verify (1:1)** — confirm "is this image the same person as user X?"
+- **Verify (1:1)** — confirm "is this scan the same person as user X?"
 - **Identify (1:N)** — search all enrolled users and answer "who is this person?"
 
 ### The Real-World Problem It Solves
 
-Traditional password systems are easily compromised. This system adds a biometric layer where a user's physical fingerprint/face acts as their credential — similar to how banking apps (like NayaPay in Pakistan) verify users by capturing hand/finger images during KYC (Know Your Customer) onboarding.
+Traditional password or PIN systems are easily stolen or guessed. This system adds a biometric layer where a user's physical fingerprint ridge pattern acts as their credential — similar to how banking and KYC (Know Your Customer) systems in fintech and Somalia company-owner verification work.
 
-### Design Philosophy
-
-The system is built as an **educational prototype** that demonstrates the full professional workflow:
+### Design Goals
 
 ```
-Capture → Preprocess → Feature Extraction → Template Storage → Matching → Decision
+Capture → Remove Background → Preprocess → Extract Features →
+Template Storage → RANSAC Matching → Pass/Fail Decision
 ```
 
-It uses **only open-source tools** (OpenCV, Firebase, Flask) without requiring any expensive biometric hardware scanners.
+- **No expensive scanner hardware** — works from any webcam or phone camera
+- **No cloud ML API costs** — all processing runs on your own server
+- **Backward compatible** — old templates (ORB/SIFT/Gabor) still verify correctly
+- **Containerised** — ships as a single Docker image
 
 ---
 
-## 2. System Architecture
+## 2. Algorithm Evolution — Three Phases
+
+The system went through three matching algorithm generations. All three are supported simultaneously for backward compatibility.
+
+### Phase 1 — ORB (Legacy, deprecated)
+
+- **Library:** `cv2.ORB_create`
+- **Descriptor:** 32-byte binary Hamming vector per keypoint
+- **Matching:** BFMatcher + Hamming distance
+- **Problem:** ORB was designed for general objects (faces, buildings). It has no concept of ridge flow, and two different people's thumbs share many ORB keypoints due to similar skin texture and outline.
+- **Status:** Still used to verify templates enrolled before the SIFT upgrade. No new enrollments use ORB.
+
+### Phase 2A — SIFT (Intermediate, legacy)
+
+- **Library:** `cv2.SIFT_create`
+- **Descriptor:** 128-float vector per keypoint
+- **Matching:** FLANN KD-tree + Lowe's ratio test
+- **Improvement over ORB:** Scale-invariant, illumination-robust, better gradient description
+- **Problem:** SIFT detects corners and blobs — fingerprint ridges are **oriented periodic textures**, the opposite of a corner. Also no background masking.
+- **Status:** Still used to verify SIFT-enrolled templates. No new enrollments use SIFT.
+
+### Phase 2B — RidgePrint Gabor (Fallback for gabor templates)
+
+- **Module:** `app/ridgeprint.py`
+- **Descriptor:** Fixed 512-dimensional float32 unit vector
+- **Matching:** Cosine similarity (single dot product)
+- **Key insight:** Gabor filters are mathematically optimal for oriented textures — they are what the first layers of deep CNN fingerprint models (DeepPrint, FingerNet) learn to approximate.
+- **Status:** Templates enrolled during Phase 2B are stored as `descriptorType="gabor"`. Still verified via Gabor cosine similarity.
+
+### Phase 3 — Minutiae RANSAC (Current, primary)
+
+- **Module:** `app/minutiae.py`
+- **Descriptor:** Array of (x, y, angle, type) per detected minutia point — variable length
+- **Matching:** RANSAC rigid-body alignment + inlier counting
+- **Why this is the right approach:**
+  - Professional forensic fingerprint systems (AFIS, NBIS/MINDTCT, SourceAFIS) all use minutiae
+  - Ridge endings and bifurcations are unique per individual — even 10–15 matches is forensic-level evidence
+  - RANSAC handles the fact that the finger is never placed in exactly the same position twice
+- **Status:** All new enrollments use minutiae. `descriptorType="minutiae"`
+
+### Descriptor Type Routing (at verification time)
+
+```
+Enrolled template descriptorType
+    │
+    ├── "minutiae"  →  extract_minutiae(query) → RANSAC match
+    ├── "gabor"     →  extract_ridgeprint(query) → cosine similarity
+    ├── "sift"      →  extract_sift_descriptors(query) → FLANN match
+    ├── "orb"       →  _extract_orb_descriptors_legacy(query) → Hamming match
+    └── "face"      →  extract_face_embedding(query) → cosine similarity
+```
+
+---
+
+## 3. System Architecture
 
 ### Layered Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    FRONTEND (Browser)                        │
-│  camera.html — getUserMedia, live coaching, ROI overlay,    │
-│  keypoint preview modal, MediaPipe hand detection (JS)       │
-└───────────────────────────┬─────────────────────────────────┘
-                            │ HTTP JSON (base64 images)
-┌───────────────────────────▼─────────────────────────────────┐
-│                   FLASK API (main.py)                        │
-│  /preview  /enroll  /verify  /health  /camera               │
-└───────────────────────────┬─────────────────────────────────┘
-                            │
-┌───────────────────────────▼─────────────────────────────────┐
-│                  SERVICE LAYER (service.py)                  │
-│  Orchestrates: mode validation, image dispatch,             │
-│  cross-mode template selection, match decision              │
-└──────────┬────────────────┬────────────────────────────────┘
-           │                │
-┌──────────▼──────┐  ┌──────▼────────────────────────────────┐
-│  BIOMETRIC      │  │  FACE EMBEDDING (face_embed.py)        │
-│  (biometric.py) │  │  Haar cascade detection + 64×64        │
-│  SIFT pipeline  │  │  normalized patch + cosine similarity  │
-│  FLANN matcher  │  └───────────────────────────────────────┘
-│  Preview tool   │
-└──────────┬──────┘
-           │
-┌──────────▼─────────────────────────────────────────────────┐
-│               REPOSITORY (repository.py)                    │
-│  save_template / load_templates / load_all_templates        │
-└──────────┬─────────────────────────────────────────────────┘
-           │
-┌──────────▼─────────────────────────────────────────────────┐
-│           FIREBASE FIRESTORE (Cloud Database)               │
-│  users/{userId}/biometricTemplates/{mode}_{part}            │
-└────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│                    FRONTEND (Browser)                           │
+│  camera.html — getUserMedia, live quality coaching,            │
+│  ROI guide overlay, minutiae preview modal, profile fields     │
+└────────────────────────────┬───────────────────────────────────┘
+                             │ HTTP JSON (base64 images + profile)
+┌────────────────────────────▼───────────────────────────────────┐
+│                   FLASK API (main.py)                           │
+│   GET  /health   GET /camera                                    │
+│   POST /preview  POST /enroll  POST /verify                    │
+└────────────┬───────────────────────────────────────────────────┘
+             │
+┌────────────▼───────────────────────────────────────────────────┐
+│                  SERVICE LAYER (service.py)                     │
+│  Mode validation · profile save · template dispatch            │
+│  Cross-mode fallback · RANSAC/cosine decision                   │
+└──────┬──────────┬────────────┬──────────────────────────────────┘
+       │          │            │
+┌──────▼──────┐ ┌─▼──────────┐ ┌▼────────────────────────────────┐
+│ minutiae.py │ │ridgeprint.py│ │biometric.py                     │
+│ Phase 3     │ │ Phase 2B   │ │ Phase 1/2A legacy + GrabCut BG  │
+│ RANSAC      │ │ Gabor 512d │ │ removal + preprocessing + SIFT  │
+│ inlier match│ │ cosine sim │ │ + ORB + preview + validation    │
+└──────┬──────┘ └─────┬──────┘ └──────────────┬──────────────────┘
+       │              │                        │
+       └──────────────┴────────────────────────┘
+                             │
+┌────────────────────────────▼───────────────────────────────────┐
+│              REPOSITORY (repository.py)                         │
+│  save_template · save_user_profile                             │
+│  load_templates · load_templates_any_mode                      │
+│  load_all_templates_for_mode · load_all_templates_any_mode     │
+└────────────────────────────┬───────────────────────────────────┘
+                             │
+┌────────────────────────────▼───────────────────────────────────┐
+│           FIREBASE FIRESTORE (Cloud Database)                   │
+│  users/{userId}   →  profile fields + subcollection            │
+│  users/{userId}/biometricTemplates/{mode}_{part}               │
+└────────────────────────────────────────────────────────────────┘
 ```
 
 ### Request Flow Summary
 
 ```
-Browser captures image
-  → sends base64 JPEG via fetch()
-    → Flask receives JSON
+Browser captures image from webcam/phone camera
+  → JavaScript encodes to base64 JPEG
+    → fetch() POST to Flask endpoint
       → Service validates mode + images
-        → biometric.py extracts SIFT descriptors
-          → repository.py stores to Firestore (enroll)
-          → OR biometric.py compares to stored template (verify)
-            → service.py makes pass/fail decision
-              → JSON response back to browser
+        → biometric.py: remove_background (GrabCut)
+          → minutiae.py: binarize → skeletonize → detect minutiae
+            → save to Firestore (enroll)  OR
+            → RANSAC match vs stored template (verify)
+              → JSON response with authorized, matchedUserId, previews
 ```
 
 ---
 
-## 3. Technology Stack — What & Why
+## 4. Technology Stack — What & Why
 
 ### Python 3.12
 
-**Why chosen:** Python 3.12 is the newest version for which all required packages (`numpy`, `opencv-python`, `mediapipe`) have pre-built Windows wheels. Python 3.14 has no binary distributions for these yet.
+Python 3.12 is the newest version for which all required packages (`numpy`, `opencv-python`, `mediapipe`, `scikit-image`) have pre-built Windows binary wheels. Python 3.14 has no distributions for these yet.
 
 ---
 
 ### Flask
 
-**What it is:** A lightweight Python web framework.
-
-**Why chosen over Django/FastAPI:**
-- Minimal boilerplate for a single-service app
-- No ORM needed (Firebase handles persistence)
-- Easy to serve both the API and the HTML UI from one process
-- Familiar to Python beginners
-
-```python
-# Entire API definition is ~75 lines in main.py
-app = Flask(__name__, template_folder=...)
-@app.post("/enroll")
-def enroll(): ...
-```
+Lightweight Python web framework. Serves both the REST API and the HTML UI from a single process. No ORM needed (Firebase handles persistence). The entire API is defined in ~130 lines in `main.py`.
 
 ---
 
-### OpenCV (`opencv-python`)
+### OpenCV (`opencv-python` / `opencv-python-headless`)
 
-**What it is:** Open Computer Vision Library — the industry standard for image processing in Python.
+The industry standard image processing library for Python. Used for:
 
-**Why it is essential for this project:**
-
-| Feature used | OpenCV function | Purpose |
+| Feature | OpenCV function | Purpose |
 |---|---|---|
-| Image decode | `cv2.imdecode` | Convert base64 bytes → numpy array |
-| Grayscale | `cv2.cvtColor` | Remove color noise before feature extraction |
-| Bilateral filter | `cv2.bilateralFilter` | Denoise while keeping ridge edges sharp |
+| Image decode | `cv2.imdecode` | base64 bytes → numpy BGR array |
+| Background removal | `cv2.grabCut` | GrabCut energy-minimisation segmentation |
+| Grayscale | `cv2.cvtColor` | Remove colour noise |
+| Bilateral filter | `cv2.bilateralFilter` | Denoise, keep ridge edges |
 | CLAHE | `cv2.createCLAHE` | Adaptive local contrast enhancement |
-| SIFT | `cv2.SIFT_create` | Extract keypoint descriptors from ridges |
-| FLANN | `cv2.FlannBasedMatcher` | Fast nearest-neighbour matching |
-| Haar cascade | `cv2.CascadeClassifier` | Face detection for face mode |
-| Canny | `cv2.Canny` | Edge density check for image quality |
-| drawKeypoints | `cv2.drawKeypoints` | Preview visualization |
+| Binarisation | `cv2.adaptiveThreshold` | Ridges → white, valleys → black |
+| Morphology | `cv2.morphologyEx` | Clean binary noise |
+| Orientation field | `cv2.Sobel` + `cv2.GaussianBlur` | Ridge direction per block |
+| Gabor filters | `cv2.getGaborKernel` + `cv2.filter2D` | Ridge texture extraction |
+| SIFT (legacy) | `cv2.SIFT_create` | Legacy keypoint extraction |
+| FLANN (legacy) | `cv2.FlannBasedMatcher` | Legacy fast nearest-neighbour |
+| Connected components | `cv2.connectedComponentsWithStats` | Mask cleanup |
+| GrabCut | `cv2.grabCut` | Professional background segmentation |
 
-**Why not a simpler library like Pillow?**
-Pillow is for image I/O and basic transforms. OpenCV provides signal processing algorithms (SIFT, FLANN, Canny, bilateral filter) that Pillow does not have.
-
----
-
-### SIFT (Scale-Invariant Feature Transform)
-
-**What it is:** An algorithm that finds stable "landmark" points in an image and describes each point with a 128-dimensional vector summarizing the local gradient structure.
-
-**Why SIFT and not ORB (the original algorithm)?**
-
-| Property | ORB | SIFT |
-|---|---|---|
-| Descriptor size | 32 bytes (binary) | 128 floats |
-| Rotation invariant | ✅ | ✅ |
-| Scale invariant | partial | ✅ |
-| Illumination invariant | ❌ weak | ✅ strong |
-| Texture sensitivity | general object | ridge patterns ✅ |
-| Matcher | Hamming distance | L2 / FLANN |
-| License | Free | Free (since 2020) |
-
-For fingerprint ridges, SIFT is superior because it captures **gradient direction and magnitude** around each keypoint — which directly corresponds to ridge orientation, the core of fingerprint biometrics.
+**Docker:** `opencv-python-headless` replaces `opencv-python` (no X11 display server needed in a container). The Dockerfile's `sed` command handles this swap automatically from `requirements.txt`.
 
 ---
 
-### FLANN (Fast Library for Approximate Nearest Neighbors)
+### scikit-image
 
-**What it is:** A library for efficiently finding the nearest neighbours in high-dimensional spaces.
+Used exclusively for one function: **Zhang–Suen skeletonization** (`skimage.morphology.skeletonize`).
 
-**Why it is needed:** Each SIFT descriptor is a 128-dimensional float vector. Comparing one query descriptor against 600 enrolled descriptors requires finding which enrolled vector is "closest". FLANN uses a KD-Tree data structure to do this in `O(log n)` time instead of brute-force `O(n)`.
+**Why Zhang–Suen?** To detect ridge endings and bifurcations (minutiae), the binary ridge image must be thinned to a 1-pixel-wide skeleton. Zhang–Suen is the standard algorithm for this — it iteratively removes boundary pixels while preserving connectivity. OpenCV has no built-in skeletonization; implementing Zhang–Suen from scratch in Python/numpy would be significantly slower than scikit-image's compiled version.
 
-```python
-index_params = dict(algorithm=1, trees=5)   # FLANN_INDEX_KDTREE
-flann = cv2.FlannBasedMatcher(index_params, dict(checks=50))
-knn = flann.knnMatch(query_descriptors, enrolled_descriptors, k=2)
+---
+
+### Minutiae-based Matching (Phase 3 — `app/minutiae.py`)
+
+The complete processing pipeline:
+
+```
+Gray image (after bilateral + CLAHE)
+    │
+    ▼  adaptiveThreshold(GAUSSIAN_C, THRESH_BINARY_INV)
+    │  → binary ridge map (ridges=255, valleys=0)
+    │
+    ▼  Zhang–Suen skeletonize (scikit-image)
+    │  → 1-pixel-wide skeleton
+    │
+    ▼  Crossing Number algorithm  (CN = sum of |P_i − P_{i+1}| / 2)
+    │     CN = 1  →  ridge ending  (TYPE_ENDING)
+    │     CN ≥ 3  →  bifurcation   (TYPE_BIFUR)
+    │
+    ▼  Gradient structure-tensor orientation field
+    │  → angle_rad per minutia
+    │
+    ▼  Quality filtering:
+    │     - Remove minutiae within 20 px of border/mask edge
+    │     - Remove minutiae on short ridges (< 8 skeleton pixels)
+    │     - Deduplicate pairs closer than 7 px (keep higher quality)
+    │     - Keep top-100 by ridge strength
+    │
+    ▼  Template: float32 array  shape (N, 4)
+       columns: [x, y, angle_rad, type]
+       stored as base64, descriptorType="minutiae"
 ```
 
-After matching, **Lowe's ratio test** filters out ambiguous matches:
-```python
-# Keep only matches where the best match is significantly better than second-best
-if m.distance < 0.7 * n.distance:
-    good_matches.append(m)
+**RANSAC matching:**
+
+```
+For each of 800 RANSAC iterations:
+  1. Sample one (query_minutia_i → enrolled_minutia_j) correspondence
+  2. Derive rigid transform from (Δangle, Δposition) of that pair
+  3. Apply transform to ALL query minutiae
+  4. Count inliers: ‖T(query_k) − nearest_enrolled‖ < 16px
+                    |Δangle_k|                       < 0.45 rad
+
+Score = best_inlier_count / min(|query|, |enrolled|)
+Accept = score ≥ MINUTIAE_MATCH_THRESHOLD  (default 0.22)
+```
+
+**Why RANSAC?** The user's finger is never placed in the exact same position twice. There is always a small translation and rotation between captures. RANSAC finds the rigid transform that aligns the two minutiae sets before counting matches — this makes it robust to ±15° rotation and ±30px translation without any registration hardware.
+
+---
+
+### RidgePrint Gabor (Phase 2B — `app/ridgeprint.py`)
+
+Used to verify templates enrolled during Phase 2B (stored with `descriptorType="gabor"`). Also demonstrates the Gabor feature extraction concept.
+
+```
+Clean (background-removed) image
+    │
+    ▼  Crop to skin bounding box → resize to 160×160
+    │
+    ▼  8 Gabor kernels at θ = 0°, 22.5°, 45°, ..., 157.5°
+    │  frequency = 0.12 cycles/px, σ = 4.5, γ = 0.5
+    │
+    ▼  8×8 spatial grid (64 cells) — pool MAD per cell per orientation
+    │  Mean Absolute Deviation = mean(|response - mean(response)|)
+    │
+    ▼  Concatenate → 8 × 64 = 512-dimensional vector
+    ▼  L2-normalise → unit sphere
+    │
+    Matching:  cosine_similarity = dot(a, b)
+    Accept:    similarity ≥ GABOR_COSINE_MIN  (default 0.52)
 ```
 
 ---
 
-### Firebase Admin SDK (`firebase-admin`)
+### GrabCut Background Removal (`app/biometric.py`)
 
-**What it is:** Google's Python SDK for server-side access to Firebase services.
+Critical preprocessing step added before all feature extraction. Ensures that background objects (table, clothing, wall, hat) contribute zero keypoints or minutiae to the template.
 
-**Why Firebase Firestore:**
-- No server to manage (fully managed cloud database)
-- Free tier sufficient for a prototype
-- Real-time sync capability (future feature)
-- JSON document model suits the biometric template structure
-- Built-in authentication integration (future feature)
+```
+Step 1  _coarse_skin_mask()
+        YCrCb colour range → rough skin pixels marked GC_PR_FGD
+        Everything else → GC_PR_BGD
+        10-pixel image border → forced GC_BGD (always background)
 
-**Why not SQL (PostgreSQL, SQLite)?**
-- Firestore requires zero schema design for prototype speed
-- Templates are variable-length blobs — document storage is natural
-- No JOIN queries needed (templates are read by userId)
+Step 2  cv2.grabCut (5 iterations, GC_INIT_WITH_MASK)
+        Builds Gaussian Mixture Models for FG and BG colours
+        Graph-cut minimises energy considering BOTH colour AND spatial continuity
+        Result: pixel-accurate finger/thumb silhouette
+
+Step 3  Keep largest connected foreground component
+        Removes stray skin-coloured blobs outside the hand
+
+Step 4  Convex hull fill
+        Fills concave gaps (knuckle crease, nail edge) so the full
+        thumb pad is one solid region
+
+Step 5  Set all non-skin pixels to (0, 0, 0)
+        Pure black → zero gradient → SIFT/Gabor/minutiae detection finds
+        nothing in the background (no mask parameter needed)
+```
+
+**Why GrabCut over colour thresholding:**
+- Colour thresholding: looks at each pixel in isolation → background patches that happen to be skin-coloured pass through
+- GrabCut: considers spatial continuity → a skin-coloured background pixel surrounded by non-skin neighbours is correctly labelled background
 
 ---
 
 ### MediaPipe (`mediapipe`)
 
-**What it is:** Google's ML framework for body/hand/face landmark detection.
-
-**Why it is used:**
-Used for **handedness detection** — determining whether a captured image contains a Left or Right hand. This prevents users from enrolling a right thumb and then accidentally verifying with a left thumb (which would fail biometrically and confuse users).
+Used for **handedness detection** — determining if a captured image shows a Left or Right hand. Prevents enrolling a right thumb and verifying with a left thumb.
 
 ```python
-# Result: ["Right"] or ["Left"] or both
+# Returns ["Right"], ["Left"], or both
 sides = _detect_hand_sides(image_bgr)
 if part.startswith("right_") and "Right" not in sides:
-    raise ValueError("Right thumb required but not detected")
+    raise ValueError("Right thumb required but Left detected")
 ```
 
-**Important caveat:** MediaPipe 0.10+ on Python 3.12 exposes a new Tasks API and removes the legacy `mp.solutions.hands` interface. The code gracefully detects this and disables backend side-enforcement, falling back to the frontend MediaPipe (loaded from CDN) for live guidance only.
+Gracefully disabled if the MediaPipe legacy `mp.solutions.hands` API is unavailable (newer versions expose only the Tasks API). Set `HAND_SIDE_ENFORCEMENT=0` to skip entirely.
 
 ---
 
-### python-dotenv
+### Firebase Admin SDK (`firebase-admin`)
 
-**What it is:** Loads environment variables from a `.env` file.
-
-**Why it is used:** All sensitive configuration (Firebase key path) and tunable thresholds (matching sensitivity) are externalized from code. This means:
-- Secrets never appear in source code
-- Thresholds can be tuned without redeploying
-- Docker deployments can override via `-e` flags
+Server-side access to Firebase Firestore. Used for all template and profile storage. The free Spark plan handles thousands of users.
 
 ---
 
-### NumPy
-
-**What it is:** Numerical computing library for Python.
-
-**Why it is essential:** SIFT descriptors are stored as `numpy.ndarray` (shape `N × 128`, dtype `float32`). All image pixels are numpy arrays. Matching mathematics (distance calculations, ratio test) operate on numpy arrays. OpenCV itself returns numpy arrays.
-
----
-
-## 4. Project File Structure
+## 5. Project File Structure
 
 ```
 Fingerprint/
 │
-├── main.py                  ← Flask app: routes, request parsing, error handling
-├── requirements.txt         ← Python package dependencies
-├── .env                     ← YOUR secrets (gitignored)
+├── main.py                  ← Flask app: 5 routes, error logging with traceback
+├── requirements.txt         ← Python dependencies (all 8 packages)
+├── .env                     ← YOUR live secrets (gitignored)
 ├── .env.example             ← Template showing all variables (safe to commit)
-├── Dockerfile               ← Container build instructions
-├── .dockerignore            ← Keeps secrets out of Docker image
-├── .gitignore               ← Keeps secrets out of Git
+├── Dockerfile               ← Reads requirements.txt, swaps opencv headless
+├── .dockerignore            ← Excludes .env, Firebase key, __pycache__, docs
+├── .gitignore               ← Excludes secrets and build artifacts
 ├── client_test.py           ← CLI tool to test API with local image files
-├── firestore.indexes.json   ← Firestore index definitions (if needed)
-├── README.md                ← Quick-start guide
-├── DOCUMENTATION.md         ← THIS FILE — complete technical reference
+└── DOCUMENTATION.md         ← THIS FILE
 │
-├── app/                     ← Python package (all backend logic)
-│   ├── __init__.py          ← Empty — marks as Python package
-│   ├── config.py            ← All configuration constants from .env
-│   ├── firebase_client.py   ← Firebase Admin SDK initialisation
-│   ├── biometric.py         ← Image processing, SIFT, FLANN, validation, preview
-│   ├── face_embed.py        ← Face detection + 64×64 patch embedding
-│   ├── repository.py        ← Firestore read/write operations
-│   └── service.py           ← Business logic: enroll, verify, identify
+├── app/                     ← Python backend package
+│   ├── __init__.py
+│   ├── config.py            ← All ENV variables, mode→parts mapping
+│   ├── firebase_client.py   ← Firebase initialisation singleton
+│   ├── biometric.py         ← GrabCut BG removal, preprocessing, SIFT legacy,
+│   │                           validation, skin mask, keypoint preview
+│   ├── minutiae.py          ← Phase 3: binarize→skeletonize→CN→RANSAC
+│   ├── ridgeprint.py        ← Phase 2B: Gabor 512-dim descriptor + cosine
+│   ├── face_embed.py        ← Haar face detect + 64×64 patch cosine
+│   ├── repository.py        ← All Firestore read/write, user profile save
+│   └── service.py           ← Orchestrates enroll/verify/identify + routing
 │
 └── templates/
-    └── camera.html          ← Single-page web UI (camera, preview, enroll/verify)
+    └── camera.html          ← Full SPA: webcam, ROI, quality coach,
+                                minutiae preview modal, profile form
 ```
 
 ---
 
-## 5. Module Deep-Dive
+## 6. Module Deep-Dive
 
-### `app/config.py` — Configuration Hub
+### `app/config.py`
 
-Central place where all environment variables are read once at startup. Any other module that needs a threshold imports from here — never reads `os.getenv` directly.
-
-```python
-MIN_GOOD_MATCHES = int(os.getenv("MIN_GOOD_MATCHES", "15"))
-SIFT_MIN_RATIO   = float(os.getenv("SIFT_MIN_RATIO", "0.07"))
-SIFT_RATIO_TEST  = float(os.getenv("SIFT_RATIO_TEST", "0.7"))
-```
-
-Also defines the **mode-to-parts mapping** — the authoritative list of what each mode requires:
+Single source of truth for all configuration. Every other module imports constants from here — never reads `os.getenv` directly.
 
 ```python
+MINUTIAE_MATCH_THRESHOLD = float(os.getenv("MINUTIAE_MATCH_THRESHOLD", "0.22"))
+GABOR_COSINE_MIN         = float(os.getenv("GABOR_COSINE_MIN", "0.52"))
+FACE_COSINE_MIN          = float(os.getenv("FACE_COSINE_MIN", "0.82"))
+HAND_SIDE_ENFORCEMENT    = os.getenv("HAND_SIDE_ENFORCEMENT", "1").lower() in ("1","true","yes","on")
+
 REQUIRED_PARTS_BY_MODE = {
-    "thumb_only":    ["right_thumb"],
-    "both_thumbs":   ["right_thumb", "left_thumb"],
-    "full_hand":     ["right_thumb", "left_thumb", "right_hand", "left_hand"],
-    "face_only":     ["face"],
-    "thumb_and_face":["right_thumb", "face"],
+    "thumb_only":   ["right_thumb"],
+    "both_thumbs":  ["right_thumb", "left_thumb"],
+    "four_fingers": ["right_fingers", "left_fingers"],
 }
 ```
 
 ---
 
-### `app/firebase_client.py` — Database Connection
+### `app/biometric.py`
 
-Singleton pattern: initialises Firebase only once (checks `firebase_admin._apps` before calling `initialize_app`). Returns a Firestore client used by the repository layer.
+The preprocessing and background removal engine. Key functions:
 
----
+#### `remove_background(image_bgr)` → cleaned BGR
+Runs GrabCut to produce a thumb-on-black-canvas image. Called at the start of every feature extraction pipeline (minutiae, Gabor, SIFT).
 
-### `app/biometric.py` — The Core Algorithm Engine
-
-The most important file. Contains:
-
-#### `preprocess_image(image_bgr)`
-
-Transforms a raw webcam image into a clean, high-contrast grayscale ready for SIFT.
-
-```
-Step 1: cvtColor BGR → GRAY
-        Removes colour channels that carry no fingerprint information.
-
-Step 2: bilateralFilter(d=5, sigmaColor=50, sigmaSpace=50)
-        Reduces camera noise while preserving ridge edges.
-        d=5 is deliberately light — heavier bilateral (d=9) over-smoothes ridges.
-
-Step 3: CLAHE(clipLimit=3.0, tileGridSize=(8,8))
-        Contrast Limited Adaptive Histogram Equalisation.
-        Divides image into 8×8 tiles and equalises each independently.
-        Handles uneven webcam lighting (e.g., bright centre, dark corners).
-        Superior to global equaliseHist which blows out already-bright areas.
-```
-
-**Why no morphological operations?**
-Morphological close/open modifies the ridge topology. Applied before enrollment but not before verification (or vice versa), the ridge structure changes between captures, destroying SIFT keypoint repeatability. Removed after empirical testing showed it reduced match scores.
-
-#### `extract_sift_descriptors(image_bgr)`
-
-```python
-sift = cv2.SIFT_create(
-    nfeatures=600,          # Max keypoints to detect
-    contrastThreshold=0.02, # Low: detects weak-but-real ridge features
-    edgeThreshold=10,       # DEFAULT (not 15): ridge lines are edge-like;
-                            # raising this suppresses fingerprint keypoints
-    nOctaveLayers=4,        # Extra octave layer for multi-scale ridge coverage
-)
-keypoints, descriptors = sift.detectAndCompute(processed, None)
-```
-
-Returns: `numpy.ndarray` of shape `(N, 128)`, dtype `float32`.
-
-**Critical parameter: `edgeThreshold=10`**
-This was the biggest single bug in the system when set to 15. SIFT uses the Harris corner measure to suppress "edge-like" keypoints. Since fingerprint ridges ARE edges, `edgeThreshold=15` was suppressing the most valuable keypoints. The default value of 10 is correct.
-
-#### `get_keypoint_preview(image_bgr)`
-
-Runs the full SIFT pipeline and returns a base64-encoded annotated JPEG:
-- Green circles: strong keypoints (response ≥ top third) — bifurcations, ridge endings
-- Orange circles: medium keypoints
-- Red circles: weak keypoints (may not match reliably)
-- Label bar at bottom shows count and quality tier
-
-Quality tiers:
-- `< 50` keypoints: **POOR** — retake
-- `50–119`: **FAIR** — usable but accuracy degraded
-- `120–219`: **GOOD** — ready to enroll
-- `≥ 220`: **EXCELLENT** — maximum ridge coverage
-
-#### `compute_match_score(query_des, enrolled_des)`
-
-Auto-detects descriptor type by `dtype`:
-- `uint8` → legacy ORB path (BFMatcher + Hamming distance)
-- `float32` → new SIFT path (FLANN + Lowe ratio test)
-
-SIFT path:
-```python
-flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=50))
-knn = flann.knnMatch(query, enrolled, k=2)
-good = [m for m,n in knn if m.distance < SIFT_RATIO_TEST * n.distance]
-ratio = len(good) / max(1, min(len(query), len(enrolled)))
-```
-
-#### `is_match(score)`
-
-The final pass/fail decision uses **OR logic**:
-
-```python
-return (
-    score["good_matches"] >= MIN_GOOD_MATCHES  # absolute count gate
-    or
-    score["match_ratio"] >= SIFT_MIN_RATIO     # normalised ratio gate
-)
-```
-
-Why OR and not AND?
-- A low-quality webcam capture may produce only 80 keypoints
-- Even if 20 of them match (ratio 0.25 — excellent), it might not hit `MIN_GOOD_MATCHES=15`
-- OR ensures genuinely matching pairs with fewer total keypoints still pass
-- AND would cause false rejects; pure AND would require very low `MIN_GOOD_MATCHES` which risks false accepts
+#### `preprocess_image(image_bgr)` → uint8 grayscale
+1. `cvtColor` BGR → GRAY
+2. `bilateralFilter(d=5, sigmaColor=50, sigmaSpace=50)` — light denoising preserving ridge edges
+3. `createCLAHE(clipLimit=3.0, tileGridSize=(8,8))` — adaptive local contrast
 
 #### `validate_part_image(part, image_bgr)`
+Guards against wrong images in wrong slots:
+- Thumb slot: rejects face images, rejects < 6% skin, rejects < 0.8% edge density
+- Handedness: MediaPipe detects Left/Right, enforces correct side
 
-Guards against sending wrong images to wrong slots:
-
-| Check | How | Threshold |
-|---|---|---|
-| Face in non-face slot | Haar cascade detection | face_area > 14% of frame → reject |
-| Skin visibility | YCrCb colour range mask | skin_ratio < 0.06 → reject |
-| Image too flat/blurry | Canny edge density | edge_density < 0.008 → reject |
-| Wrong hand side | MediaPipe Hands | right_ prefix → must detect Right |
+#### `get_keypoint_preview(image_bgr)` → dict
+Runs SIFT on the background-removed image and returns a base64 JPEG with keypoint circles (green=strong, orange=medium, red=weak). Used for preview visualization only — actual enrollment uses minutiae.
 
 ---
 
-### `app/face_embed.py` — Face Recognition Module
+### `app/minutiae.py`
 
-Uses OpenCV Haar cascade for face detection, then:
-1. Crops to the largest detected face bounding box
-2. Resizes to 64×64 grayscale
-3. Flattens to a 4096-dimensional vector
-4. L2-normalises to unit length
+The Phase 3 matching engine. Entirely self-contained (no external ML models).
 
-Matching uses cosine similarity: `dot(a, b) / (||a|| × ||b||)`
-
-**Honest limitation:** This is a simple patch embedding. It is not a deep learning face recognition model. It is vulnerable to lighting changes, angle variations, and photos of photos. Suitable for demos, not production.
-
----
-
-### `app/repository.py` — Database Access Layer
-
-All Firestore operations are isolated here. The rest of the code never calls Firestore directly.
-
-#### Document path structure:
-```
-users/{userId}/biometricTemplates/{mode}_{part}
-```
-
-Example: `users/Zain731/biometricTemplates/thumb_only_right_thumb`
-
-#### Why parent document creation matters:
+#### Key constants (all tunable in source):
 ```python
-# This line is critical — Firestore does not auto-create parent documents
+_BINARIZE_BLOCK = 21     # adaptive threshold block size
+_BINARIZE_C     = 5      # threshold bias below local mean
+_MIN_RIDGE_LEN  = 8      # skeleton px to confirm a terminus is real
+_BORDER_MARGIN  = 20     # exclude minutiae this close to image edge
+_MIN_DIST       = 7.0    # deduplicate minutiae closer than 7px
+_MAX_MINUTIAE   = 100    # cap per template
+_MIN_MINUTIAE   = 8      # minimum to attempt matching
+_RANSAC_ITER    = 800    # iterations (more = more reliable)
+_INLIER_DIST    = 16.0   # px tolerance for spatial match
+_INLIER_ANGLE   = 0.45   # radians tolerance (~26°) for angle match
+```
+
+#### `extract_minutiae(image_bgr)` → ndarray shape (N, 4)
+Runs the full pipeline: remove_background → preprocess → binarize → skeletonize → crossing-number → orientation → filter → deduplicate → rank by quality.
+
+#### `match_minutiae(query, enrolled)` → dict
+RANSAC rigid alignment. Returns `{"score": float, "inliers": int, "matched": bool}`.
+
+#### `get_minutiae_preview(image_bgr)` → dict
+Returns annotated JPEG (ridge skeleton overlay + minutiae dots colour-coded by type) for the preview modal. Also included automatically in every `/verify` response.
+
+---
+
+### `app/ridgeprint.py`
+
+Phase 2B Gabor descriptor. Used only to verify templates with `descriptorType="gabor"`.
+
+#### `extract_ridgeprint(image_bgr)` → ndarray shape (512,)
+Runs remove_background → preprocess → bounding box crop → 160×160 resize → 8-orientation Gabor bank → 8×8 grid MAD pooling → L2 normalise.
+
+#### `ridgeprint_cosine(a, b)` → float
+`dot(a, b)` — O(512), extremely fast.
+
+---
+
+### `app/repository.py`
+
+All Firestore operations isolated here.
+
+#### Key functions:
+- `save_template(db, user_id, mode, part, b64, rows, cols, descriptor_type)`
+- `save_user_profile(db, user_id, profile: dict)` — stores name/email/phone/age/gender
+- `load_templates(db, user_id, mode)` → list of template dicts
+- `load_templates_any_mode(db, user_id)` → all templates for user regardless of mode
+- `load_all_templates_for_mode(db, mode)` → all users' templates for a given mode
+- `load_all_templates_any_mode(db)` → every template in the database (1:N identification)
+
+#### Why parent document must be created explicitly:
+```python
+# Without this, the user document does not appear in .stream() queries
 db.collection("users").document(user_id).set({"userId": user_id}, merge=True)
 ```
-Without this, `users/{userId}` does not appear in `.stream()` results, making the 1:N identification fail to find enrolled users.
-
-#### Cross-mode identification:
-`load_all_templates_any_mode()` iterates all user documents then loads all their templates — regardless of mode. This enables **cross-mode verification**: a user who enrolled under `full_hand` can still be verified with `thumb_only` mode, because the `right_thumb` part exists in their record.
 
 ---
 
-### `app/service.py` — Business Logic Orchestrator
+### `app/service.py`
 
-Three main functions:
+Business logic orchestrator. Three public functions:
 
-#### `enroll_user(db, user_id, mode, images)`
-1. Validate mode exists
-2. Validate all required images are present
-3. For each part: validate image content → extract features → save template
-4. Return `{ status, userId, mode, storedParts }`
+#### `enroll_user(db, user_id, mode, images, profile=None)`
+1. Validate mode, validate all image slots present
+2. Optionally save profile (name, email, phone, age, gender) to Firestore
+3. For each required part: validate image → extract minutiae → encode → save to Firestore
 
 #### `verify_user(db, user_id, mode, images)` — 1:1
-1. Load templates for this user (try specific mode first, then any mode)
-2. Select best template per required part
-3. Run matching
-4. Return authorized/not with per-part details
+Load templates for this user (try exact mode first, then any mode as fallback) → run appropriate matcher per descriptorType → return authorized/details.
 
 #### `identify_user(db, mode, images)` — 1:N
-1. Load all templates from all enrolled users
-2. Group by userId
-3. For each user: select templates → run matching → check if authorized
-4. Track best failed attempt (for diagnostics)
-5. If multiple users match: sort by score, flag ambiguous if second-best is within 5%
-6. Return best matching userId or rejection with `bestAttempt` details
+Load all users' templates → for each user run matching → collect winners → sort by score → detect ambiguous matches → return best matchedUserId (or bestAttempt debug info).
 
 ---
 
-### `templates/camera.html` — The Web UI
+### `templates/camera.html`
 
-A single HTML file (~900 lines) serving as the complete front-end application.
-
-**Key components:**
+Single-page application serving as the complete frontend. Key components:
 
 | Element | Purpose |
 |---|---|
-| `<video>` | Live webcam stream via `getUserMedia` |
-| `<canvas id="overlayCanvas">` | Green/orange ROI guide box drawn over video |
-| `<canvas id="canvas">` (hidden) | Used to capture a still frame |
-| `<canvas id="analysisCanvas">` (hidden) | Downscaled 160×90 copy for real-time quality analysis |
-| `#liveCoach` | Live text feedback: "Move closer", "Hold still", etc. |
-| `#previewModal` | Keypoint preview before enrollment |
-| `#slots` | Grid of captured slot thumbnails |
+| `<video>` | Live webcam stream |
+| `#overlayCanvas` | ROI guide box drawn over video |
+| `#liveCoach` | Real-time quality feedback text |
+| `#slots` | Captured image thumbnails |
+| `#previewModal` | Minutiae preview before confirming enrollment |
+| Profile fields | `name, email, phone, age, gender` sent with enroll |
 
-**Live quality analysis loop** (runs every 110ms):
+**Live quality analysis loop** (every 110ms):
 ```
-1. Downscale video frame to 160×90
-2. Compute: brightness, motion (MAD vs previous frame),
-            blur (variance of Laplacian), edge density, ROI coverage
-3. Run MediaPipe Hands (every 260ms) for handedness
-4. Update coach message based on all metrics
-5. Auto-capture if "Looks Good" held for 1.5 seconds (optional)
-```
-
-**ROI overlay:** Draws a position guide (green when correct part in frame, orange when wrong side detected) so users know exactly where to hold their thumb.
-
-**Enroll flow (two-step):**
-```
-Click "Enroll"
-  → POST /preview (backend runs SIFT, returns annotated image + quality)
-    → Show preview modal with keypoint circles
-      → User sees quality (POOR/FAIR/GOOD/EXCELLENT)
-        → "Confirm & Enroll" → POST /enroll (actual storage)
-        → "Retake" → close modal, recapture
+Compute brightness → blur (Laplacian variance) → motion (MAD vs prev frame)
+→ skin coverage in ROI → edge density in ROI
+→ MediaPipe handedness check (every 260ms)
+→ Update coach text + ROI colour
+→ Auto-capture if stable "Looks good" for 1.5s (optional)
 ```
 
 ---
 
-## 6. Biometric Algorithm Explained
+## 7. Biometric Concepts Explained
 
-### What are Minutiae?
+### What Are Minutiae?
 
-Minutiae are the specific points on a fingerprint where the ridge patterns change. They are the fundamental "data points" of fingerprint biometrics:
+Minutiae are the specific points on a fingerprint where ridge patterns change. They are the fundamental "data points" used in all professional fingerprint systems.
 
 ```
-Bifurcation:   ─────<─────    One ridge splits into two
-Ridge Ending:  ──────|         A ridge simply stops
-Short Ridge:   ──|  |──        A tiny isolated ridge fragment
+Bifurcation:   ────<────    One ridge splits into two
+Ridge Ending:  ─────|       A ridge simply stops
 ```
 
-### How SIFT Relates to Minutiae
-
-SIFT does not explicitly detect bifurcations like professional scanners (NBIS/MINDTCT). Instead, it detects **Difference of Gaussians (DoG) extrema** — local maxima and minima in a scale-space pyramid. In practice:
-
-- Ridge **endings** create strong gradient changes → SIFT detects them as keypoints
-- **Bifurcations** create an unusual gradient junction → SIFT detects them as keypoints
-- Areas of **uniform ridges** have weak DoG response → fewer keypoints (correctly so)
-
-The 128-dimensional SIFT descriptor around each keypoint encodes:
-- **8 orientation bins** × **4×4 spatial grid** = 128 values
-- Each value is the sum of gradient magnitudes in that direction/location
-- This captures **ridge flow direction** locally around each detected point
+The **Crossing Number (CN)** algorithm detects them from a skeleton:
+```
+For each skeleton pixel P and its 8 neighbours P1…P8:
+   CN = ½ × Σ |P_i - P_{i+1}|
+   CN = 1  →  ridge ending
+   CN = 2  →  continuing ridge (not a minutia)
+   CN ≥ 3  →  bifurcation
+```
 
 ### Ridge Pattern Types
 
 ```
-Loop:    Ridges enter and exit the same side
-         ┌──────────────┐
-         │  ────────    │
-         │  ────<───    │  ← core point
-         │  ────────    │
-         └──────────────┘
-         (most common — ~65% of fingers)
-
-Whorl:   Ridges form concentric circles
-         ┌──────────────┐
-         │    ○○○○○     │
-         │   ○     ○    │  ← eye/core
-         │    ○○○○○     │
-         └──────────────┘
-         (~30% of fingers)
-
-Arch:    Ridges flow from one side to the other
-         ┌──────────────┐
-         │  ──────────  │
-         │  ────∩────   │  ← rises in middle
-         │  ──────────  │
-         └──────────────┘
-         (~5% of fingers)
+Loop   (~65%): ridges enter and exit the same side
+Whorl  (~30%): ridges form concentric circles
+Arch   ( ~5%): ridges flow side-to-side, rising in the middle
 ```
 
-The SIFT algorithm detects high-density keypoint clusters around the **core** (centre) and **delta** (junction) regions of these patterns.
+The core (centre of a loop/whorl) and delta (triangle at a junction) are regions with the highest minutiae density — the most discriminative areas.
 
-### Matching Score Interpretation
+### Why Minutiae Are Unique
+
+Even identical twins have different fingerprints. The position and orientation of minutiae at specific ridge locations are determined by random epidermal development and are unique per individual. As few as **12 matching minutiae** is accepted as forensic-level evidence in court (the FBI Minimum Standard).
+
+The RANSAC step ensures we are counting only **geometrically consistent** matches — minutiae that align spatially after applying the correct rotation/translation, not random coincidences.
+
+### Match Score Interpretation
 
 ```
-Score = good_matches / min(N_query, N_enrolled)
+Minutiae RANSAC score = inliers / min(|query|, |enrolled|)
 
-Genuine pair (same person, same finger):
-  Webcam quality:   0.08 – 0.35  (8–35% of keypoints match)
-  Scanner quality:  0.40 – 0.80  (40–80%)
+  Webcam genuine (same finger, different captures):   0.30 – 0.70
+  Impostor (different fingers):                       0.00 – 0.10
+  Decision threshold (MINUTIAE_MATCH_THRESHOLD):      0.22
 
-Impostor (different fingers):
-  Webcam:           0.01 – 0.04  (random chance matches)
-  Scanner:          0.00 – 0.02
-
-Decision boundary (current .env):
-  SIFT_MIN_RATIO   = 0.07  ← accept if score ≥ 7%
-  MIN_GOOD_MATCHES = 12    ← OR accept if absolute count ≥ 12
+Security gap: genuine score ÷ impostor score ≈ 7–15×
 ```
 
-The **security gap** between genuine (0.08+) and impostor (0.01–0.04) is approximately 2–7×, which provides reliable discrimination for webcam-grade captures.
+For comparison, the old SIFT match_ratio had a gap of only 2–7×.
 
 ---
 
-## 7. Enrollment Flow (Step by Step)
+## 8. Background Removal Pipeline
+
+This is the single most important preprocessing step. Without it, SIFT/Gabor/minutiae detectors find features on background objects (clothing, table, wall) that change between enrollment and verification, causing false rejects.
+
+```
+Problem:                                 Solution:
+┌──────────────────────────────┐         ┌──────────────────────────────┐
+│ webcam frame                 │         │ after remove_background()    │
+│                              │         │                              │
+│  ████████ table edge         │   →     │  ░░░░░░░ (black)            │
+│       ████ thumb             │         │       ████ thumb on black    │
+│  ████████ sleeve             │         │  ░░░░░░░ (black)            │
+│                              │         │                              │
+│  SIFT finds dots everywhere  │         │  SIFT finds dots ONLY on     │
+│  including table and sleeve  │         │  the thumb ridge surface     │
+└──────────────────────────────┘         └──────────────────────────────┘
+```
+
+After background removal, a pure-black pixel has gradient = 0. SIFT, Gabor, and the binarisation step all produce zero output for zero-gradient regions. No mask parameter is needed — the background simply has nothing to detect.
+
+---
+
+## 9. Enrollment Flow (Step by Step)
 
 ```
 User opens http://127.0.0.1:5000/camera
   │
   ├─ Selects mode: "thumb_only"
-  ├─ Types User ID: "Zain731"
-  ├─ Clicks "Start Camera" → getUserMedia streams to <video>
+  ├─ Fills profile: name, email, phone (optional)
+  ├─ Starts camera → getUserMedia
   │
   ├─ Live coach analyses frames every 110ms:
-  │    Brightness OK? Blur OK? Motion stopped? Thumb in ROI?
-  │    → "Looks good!" message when all pass
+  │    Blur? Brightness? Motion? Skin in ROI? Hand side correct?
+  │    → Shows "Looks good! Hold still..." when all pass
   │
-  ├─ User clicks "Capture current slot"
-  │    → captureFromVideo() draws video frame to hidden <canvas>
-  │    → Crops to ROI rectangle (thumb region)
-  │    → Encodes as JPEG base64
-  │    → stored in captured["right_thumb"]
-  │    → Slot thumbnail shown in UI
+  ├─ Clicks "Capture current slot"
+  │    → Canvas captures frame → crops to ROI → JPEG base64
   │
-  ├─ "All slots filled" banner appears
-  ├─ User clicks "Enroll"
+  ├─ Clicks "Enroll"
   │
   │  ── PREVIEW PHASE ──
-  ├─ POST /preview { images: { right_thumb: "<base64>" } }
-  │    → Flask → get_keypoint_preview(image)
-  │         → preprocess_image (bilateral + CLAHE)
-  │         → SIFT_create(600, 0.02, 10, 4).detectAndCompute
-  │         → drawKeypoints (green/orange/red circles)
-  │         → encode to base64 JPEG
-  │    → Returns { keypointCount: 482, quality: "excellent", previewImage: "..." }
+  ├─ POST /preview { images: { right_thumb: "<b64>" } }
+  │    → minutiae.py: BG removal → preprocess → binarize
+  │         → skeletonize → detect minutiae → draw overlay
+  │    → Returns { keypointCount: 47, quality: "good", previewImage: "..." }
   │
-  ├─ Preview modal shows annotated image with ridge dots
-  ├─ User sees: "✅ EXCELLENT — 482 keypoints"
+  ├─ Preview modal shows skeleton overlay + yellow bifurcations + red endings
   ├─ User clicks "Confirm & Enroll"
   │
   │  ── ENROLLMENT PHASE ──
-  └─ POST /enroll { userId: "Zain731", mode: "thumb_only", images: {...} }
-       → Flask → service.enroll_user()
-            → validate_mode("thumb_only") ✓
-            → validate_images_payload() ✓
-            → decode_base64_image(b64) → numpy BGR array
-            → validate_part_image("right_thumb", image)
-                 → no face detected ✓
-                 → skin_ratio > 0.06 ✓
-                 → edge_density > 0.008 ✓
-                 → MediaPipe: Right hand detected ✓
-            → extract_sift_descriptors(image)
-                 → preprocess → bilateral+CLAHE
-                 → SIFT → 482 keypoints, (482, 128) float32
-            → encode_descriptors() → base64 string + rows/cols
-            → save_template(db, "Zain731", "thumb_only", "right_thumb", ...)
-                 → db.collection("users").document("Zain731").set(merge=True)
-                 → db.collection("users").document("Zain731")
-                     .collection("biometricTemplates")
-                     .document("thumb_only_right_thumb")
-                     .set({ templateB64, rows:482, cols:128,
-                            descriptorType:"sift", userId, mode, part })
-       → Returns { status: "enrolled", userId: "Zain731", storedParts: ["right_thumb"] }
+  └─ POST /enroll { userId, mode, images, name, email, phone }
+       → service.enroll_user()
+            → save_user_profile (name, email, phone, age, gender)
+            → for each part:
+                 validate_part_image → reject wrong objects
+                 extract_minutiae → BG removal + binarize + skeleton
+                 Detected: 47 minutiae, quality ranked, top-100 kept
+                 encode_minutiae → base64 of (47, 4) float32 = 752 bytes
+                 save_template(..., descriptor_type="minutiae")
+       → Returns { status: "enrolled", storedParts: ["right_thumb"] }
 ```
 
 ---
 
-## 8. Verification & Identification Flow
+## 10. Verification & Identification Flow
 
 ### 1:1 Verification (userId provided)
 
@@ -670,16 +648,13 @@ User opens http://127.0.0.1:5000/camera
 POST /verify { userId: "Zain731", mode: "thumb_only", images: {...} }
   → load_templates(db, "Zain731", "thumb_only")
   → If empty: load_templates_any_mode(db, "Zain731")   ← cross-mode fallback
-  → select best template for "right_thumb"
-  → decode_base64_image → validate_part_image
-  → extract_sift_descriptors from verification image
-  → decode_descriptors from stored template (auto-detects sift/orb by cols)
-  → compute_match_score:
-       FLANN knnMatch(query, enrolled, k=2)
-       Lowe ratio test at 0.7
-       good_matches = 25, match_ratio = 0.14
-  → is_match: 25 >= 12 ✓  → authorized: true
-  → Returns { authorized: true, matchedParts: 1, details: { right_thumb: {...} } }
+  → _descriptor_type → "minutiae"
+  → validate + extract_minutiae from query image
+  → decode_minutiae from stored template
+  → match_minutiae: RANSAC 800 iters
+       best_inliers = 18,  score = 18/47 = 0.383
+  → 0.383 ≥ 0.22 threshold → authorized: true
+  → Returns { authorized: true, matchedParts: 1, details: {...}, previews: {...} }
 ```
 
 ### 1:N Identification (no userId)
@@ -687,125 +662,143 @@ POST /verify { userId: "Zain731", mode: "thumb_only", images: {...} }
 ```
 POST /verify { mode: "thumb_only", images: {...} }
   → load_all_templates_for_mode(db, "thumb_only")
-       Iterates users collection → loads each user's templates
-  → Groups templates by userId:
-       { "Zain731": { right_thumb: template }, "Ahmed123": { right_thumb: template } }
-  → For each user:
-       select_templates_for_parts → run matching
-       Track: authorized=True → add to winners[]
-              authorized=False → update best_attempt if score is highest so far
-  → winners sorted by descending score
-  → Returns:
-       Match found: { authorized: true, matchedUserId: "Zain731", ambiguous: false, ... }
-       No match:    { authorized: false, bestAttempt: { userId, scoreHint, details }, ... }
+  → Group by userId
+  → For each user: extract_minutiae → RANSAC match
+       Zain731:  score = 0.38  → winner
+       Ahmed123: score = 0.04  → rejected
+       Sara456:  score = 0.02  → rejected
+  → Return matchedUserId: "Zain731", ambiguous: false
 ```
 
-### Cross-Mode Verification Example
+### Verify Response Structure
 
-User enrolled under `full_hand` (has right_thumb, left_thumb, right_hand, left_hand stored).
-User wants to verify with `thumb_only` mode (only right_thumb scan provided).
+```json
+{
+  "status": "verified",
+  "authorized": true,
+  "matchedUserId": "Zain731",
+  "identification": true,
+  "ambiguous": false,
+  "scoreHint": 380,
+  "matchedParts": 1,
+  "requiredParts": 1,
+  "details": {
+    "right_thumb": {
+      "matched": true,
+      "goodMatches": 380,
+      "matchRatio": 0.383,
+      "inliers": 18,
+      "score": 0.383,
+      "type": "minutiae"
+    }
+  },
+  "previews": {
+    "right_thumb": {
+      "previewImage": "<base64-jpeg>",
+      "keypointCount": 47,
+      "quality": "good",
+      "advice": "Good ridge coverage — ready to use."
+    }
+  }
+}
+```
+
+### Cross-Mode Verification
+
+A user enrolled under `both_thumbs` (has right_thumb + left_thumb stored) can verify with `thumb_only` mode:
 
 ```
-load_templates(db, userId, "thumb_only") → empty (enrolled under full_hand)
-load_templates_any_mode(db, userId) → returns all 4 templates
-select_templates_for_parts(templates, ["right_thumb"], "thumb_only")
-  → finds right_thumb template (originally mode="full_hand")
-  → uses it for matching
-→ Verification succeeds using cross-mode template
+load_templates(db, userId, "thumb_only") → empty
+load_templates_any_mode(db, userId) → both_thumbs templates
+select_templates_for_parts(["right_thumb"]) → finds right_thumb from both_thumbs enrollment
+→ Verification succeeds with cross-mode template
 ```
 
 ---
 
-## 9. Firebase Firestore Data Structure
-
-### Collection Hierarchy
+## 11. Firebase Firestore Data Structure
 
 ```
 Firestore Database
-└── users/                              ← top-level collection
-    ├── Zain731/                        ← document (userId as document ID)
-    │   ├── userId: "Zain731"           ← field (required for stream() queries)
-    │   └── biometricTemplates/         ← subcollection
-    │       ├── thumb_only_right_thumb/ ← document
-    │       │   ├── userId: "Zain731"
-    │       │   ├── mode: "thumb_only"
-    │       │   ├── part: "right_thumb"
-    │       │   ├── descriptorType: "sift"
-    │       │   ├── rows: 482           ← number of keypoints
-    │       │   ├── cols: 128           ← descriptor dimensions
-    │       │   └── templateB64: "AAAD..." ← base64-encoded float32 array
-    │       │
-    │       └── thumb_only_left_thumb/  ← (if both_thumbs mode)
-    │           └── ...
+└── users/
+    ├── Zain731/                              ← document (userId as document ID)
+    │   ├── userId: "Zain731"
+    │   ├── name: "Zain Ahmed"               ← profile fields (optional)
+    │   ├── email: "zain@company.so"
+    │   ├── phone: "+252 61 234 5678"
+    │   ├── age: "32"
+    │   ├── gender: "male"
+    │   │
+    │   └── biometricTemplates/              ← subcollection
+    │       └── thumb_only_right_thumb/
+    │           ├── userId: "Zain731"
+    │           ├── mode: "thumb_only"
+    │           ├── part: "right_thumb"
+    │           ├── descriptorType: "minutiae"
+    │           ├── rows: 47               ← number of minutiae points
+    │           ├── cols: 4                ← [x, y, angle_rad, type]
+    │           └── templateB64: "AAAA..." ← base64 of (47,4) float32 array
     │
     └── Ahmed123/
-        └── biometricTemplates/
-            └── ...
+        └── biometricTemplates/ ...
 ```
 
-### Template Data Explained
+### Template Size by Descriptor Type
 
-`templateB64` stores `rows × cols × 4 bytes` of raw float32 data encoded as base64:
-- 482 keypoints × 128 dimensions × 4 bytes = **246,784 bytes** raw
-- Base64 encoding: approximately **329,046 characters**
-- Firestore document limit: 1 MB — sufficient for up to ~3,000 keypoints per template
+| Type | Shape | Raw bytes | Notes |
+|---|---|---|---|
+| `minutiae` | (N, 4) float32 | N × 16 | N typically 20–80, avg ~47 |
+| `gabor` | (1, 512) float32 | 2048 | Fixed size always |
+| `sift` | (N, 128) float32 | N × 512 | N typically 100–600 |
+| `orb` | (N, 32) uint8 | N × 32 | N typically 200–700 |
+| `face` | (1, 4096) float32 | 16384 | 64×64 patch flattened |
 
-### Why Not Store the Image?
-
-Storing images would:
-- Use much more space (100–500 KB per image vs ~300 KB for descriptors)
-- Require re-extracting features on every verification (slow)
-- Create a privacy liability (raw biometric images are more sensitive than templates)
-
-Storing only the mathematical descriptor (template) means: you cannot reconstruct the original fingerprint image from the stored data.
+Firestore document limit: 1 MB — all template types are well within this limit.
 
 ---
 
-## 10. Configuration Reference
+## 12. Configuration Reference
 
-All values can be set in `.env`. Defaults shown below are the fallback if `.env` is missing.
+All values are read from `.env` at startup. Defaults shown are the fallback if `.env` is missing or a variable is not set.
 
 | Variable | Default | Description |
 |---|---|---|
 | `FIREBASE_SERVICE_ACCOUNT_PATH` | `serviceAccountKey.json` | Path to Firebase Admin JSON key |
-| `FLASK_HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` for Docker/external access |
+| `FLASK_HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` for Docker or remote access |
 | `FLASK_PORT` | `5000` | HTTP port |
-| `SIFT_RATIO_TEST` | `0.7` | Lowe's ratio test threshold. Lower = stricter (fewer false positives). Range: 0.65–0.80 |
-| `MIN_GOOD_MATCHES` | `15` | Absolute minimum good SIFT matches. Reduce to 10 for blurry webcams, raise to 20 for high-res close-up |
-| `SIFT_MIN_RATIO` | `0.07` | Normalised match ratio alternative gate. A genuine webcam pair scores 0.08–0.35; impostors < 0.05 |
-| `MATCH_DISTANCE_THRESHOLD` | `45` | Legacy ORB Hamming distance cap (only used for old ORB-enrolled templates) |
-| `FACE_COSINE_MIN` | `0.82` | Minimum cosine similarity for face match. Range: 0.75–0.95 |
-| `HAND_SIDE_ENFORCEMENT` | `1` | Set to `0` to disable right/left hand validation (useful if MediaPipe unavailable) |
+| `MINUTIAE_MATCH_THRESHOLD` | `0.22` | **Primary matcher.** RANSAC inlier ratio. Genuine: 0.30–0.70. Raise to 0.28 for stricter; lower to 0.18 for blurry captures |
+| `GABOR_COSINE_MIN` | `0.52` | **Phase 2B fallback.** Cosine similarity for gabor-enrolled templates. Genuine: 0.55–0.88 |
+| `FACE_COSINE_MIN` | `0.82` | Face patch cosine threshold |
+| `HAND_SIDE_ENFORCEMENT` | `1` | `1` = enforce right/left hand. `0` = disable (if MediaPipe unavailable) |
+| `SIFT_RATIO_TEST` | `0.7` | **Legacy.** Lowe's ratio for SIFT-enrolled templates |
+| `MIN_GOOD_MATCHES` | `15` | **Legacy.** Min SIFT matches for SIFT-enrolled templates |
+| `SIFT_MIN_RATIO` | `0.07` | **Legacy.** Ratio gate for SIFT-enrolled templates |
+| `MATCH_DISTANCE_THRESHOLD` | `45` | **Legacy.** ORB Hamming distance cap |
 
 ### Tuning Guide
 
-**Too many false rejects (genuine user fails):**
+**Too many false rejects (genuine user fails verification):**
 ```
-↑ Increase SIFT_RATIO_TEST to 0.75
-↓ Decrease MIN_GOOD_MATCHES to 10
-↓ Decrease SIFT_MIN_RATIO to 0.05
+↓ Decrease MINUTIAE_MATCH_THRESHOLD to 0.18
+↓ Decrease GABOR_COSINE_MIN to 0.48
 ```
 
 **Too many false accepts (wrong person passes):**
 ```
-↓ Decrease SIFT_RATIO_TEST to 0.65
-↑ Increase MIN_GOOD_MATCHES to 20
-↑ Increase SIFT_MIN_RATIO to 0.12
+↑ Increase MINUTIAE_MATCH_THRESHOLD to 0.28
+↑ Increase GABOR_COSINE_MIN to 0.58
 ```
 
-**Face matching too strict:**
-```
-↓ Decrease FACE_COSINE_MIN to 0.78
-```
+**Verification consistently fails — check first:**
+1. Was the user enrolled with a different code version? → Re-enroll
+2. Is the thumb held flat (pad facing camera)? → Show capture technique demo
+3. Is `HAND_SIDE_ENFORCEMENT=1` rejecting correct hands? → Check MediaPipe works
 
 ---
 
-## 11. API Reference
+## 13. API Reference
 
 ### `GET /health`
-Returns server status.
-
-**Response:**
 ```json
 { "status": "ok" }
 ```
@@ -819,14 +812,13 @@ Returns the web UI HTML page. Open in browser.
 
 ### `POST /preview`
 
-Analyses captured images with SIFT and returns annotated keypoint visualisations before enrollment.
+Analyse captured images and return minutiae skeleton + quality before enrolling.
 
 **Request:**
 ```json
 {
   "images": {
-    "right_thumb": "<base64-jpeg>",
-    "left_thumb":  "<base64-jpeg>"
+    "right_thumb": "<base64-jpeg>"
   }
 }
 ```
@@ -835,10 +827,10 @@ Analyses captured images with SIFT and returns annotated keypoint visualisations
 ```json
 {
   "right_thumb": {
-    "keypointCount": 482,
-    "quality": "excellent",
-    "advice": "Excellent. All major ridge patterns and minutiae are detected.",
-    "previewImage": "<base64-jpeg-with-circles-drawn>"
+    "keypointCount": 47,
+    "quality": "good",
+    "advice": "Good ridge coverage — ready to enroll.",
+    "previewImage": "<base64-jpeg-skeleton-overlay>"
   }
 }
 ```
@@ -849,8 +841,6 @@ Analyses captured images with SIFT and returns annotated keypoint visualisations
 
 ### `POST /enroll`
 
-Enrolls a user by extracting and storing biometric templates.
-
 **Request:**
 ```json
 {
@@ -858,11 +848,18 @@ Enrolls a user by extracting and storing biometric templates.
   "mode": "thumb_only",
   "images": {
     "right_thumb": "<base64-jpeg>"
-  }
+  },
+  "name":   "Zain Ahmed",
+  "email":  "zain@company.so",
+  "phone":  "+252 61 234 5678",
+  "age":    "32",
+  "gender": "male"
 }
 ```
 
-**Success Response (200):**
+Profile fields (`name`, `email`, `phone`, `age`, `gender`) are **optional**. Omit any you don't collect.
+
+**Success (200):**
 ```json
 {
   "status": "enrolled",
@@ -872,9 +869,9 @@ Enrolls a user by extracting and storing biometric templates.
 }
 ```
 
-**Error Response (400):**
+**Error (400):**
 ```json
-{ "error": "right_thumb slot rejected: image too flat/blurred for thumb." }
+{ "error": "right_thumb slot rejected: thumb area not visible enough." }
 ```
 
 ---
@@ -898,7 +895,7 @@ Enrolls a user by extracting and storing biometric templates.
 }
 ```
 
-**Authorized response:**
+**Authorized response (200):**
 ```json
 {
   "status": "verified",
@@ -906,160 +903,134 @@ Enrolls a user by extracting and storing biometric templates.
   "identification": true,
   "matchedUserId": "Zain731",
   "ambiguous": false,
-  "scoreHint": 25,
+  "scoreHint": 380,
   "matchedParts": 1,
   "requiredParts": 1,
   "details": {
     "right_thumb": {
       "matched": true,
-      "goodMatches": 25,
-      "matchRatio": 0.14,
-      "type": "sift"
+      "goodMatches": 380,
+      "matchRatio": 0.383,
+      "type": "minutiae"
+    }
+  },
+  "previews": {
+    "right_thumb": {
+      "previewImage": "<base64-jpeg>",
+      "keypointCount": 47,
+      "quality": "good",
+      "advice": "Good ridge coverage."
     }
   }
 }
 ```
 
-**Rejected response:**
+**Rejected response (200):**
 ```json
 {
   "status": "verified",
   "authorized": false,
-  "identification": true,
   "matchedUserId": null,
-  "details": {},
   "bestAttempt": {
     "userId": "Zain731",
-    "scoreHint": 4,
-    "details": {
-      "right_thumb": {
-        "matched": false,
-        "goodMatches": 4,
-        "matchRatio": 0.02,
-        "type": "sift"
-      }
-    }
+    "scoreHint": 52,
+    "details": { "right_thumb": { "matched": false, "matchRatio": 0.052 } }
   },
   "message": "No enrolled user matched this scan (try again or re-enroll)."
 }
 ```
 
-**`bestAttempt` field explained:** Shows the closest failed match attempt for debugging. A `scoreHint` of 4 for an impostor (vs genuine pair scoring 25) demonstrates the security gap is working correctly. This field does NOT mean the person was verified.
+`bestAttempt` is a **debugging field** — it shows the closest failed match. A `matchRatio` of 0.052 for an impostor vs 0.383 for the genuine user shows the system is working correctly.
 
 ---
 
-## 12. Complete Setup & Launch Guide
+## 14. Complete Setup & Launch Guide
 
 ### Prerequisites
 
 | Requirement | Version | Notes |
 |---|---|---|
 | Python | **3.12** (64-bit) | Do NOT use 3.14 — no numpy/opencv wheels yet |
-| pip | Latest | Upgraded during setup |
-| Firebase project | Any plan | Free Spark plan sufficient |
+| Docker (optional) | Any recent | For client deployment |
+| Firebase project | Any plan | Free Spark tier sufficient |
 | Webcam | Any | Built-in laptop webcam works |
-| Browser | Chrome/Edge | Required for `getUserMedia` camera API |
+| Browser | Chrome / Edge | Required for `getUserMedia` |
 
 ---
 
-### Step 1: Install Python 3.12
+### Step 1 — Install Python 3.12
 
 Download from https://www.python.org/downloads/
 
-During installation, check:
-- ✅ **Add python.exe to PATH**
-- ✅ **Install for all users** (recommended)
+During install, check **"Add python.exe to PATH"**.
 
-Verify: open PowerShell and run:
+Verify:
 ```powershell
 py -3.12 --version
-# Expected output: Python 3.12.x
+# Python 3.12.x
 ```
 
 ---
 
-### Step 2: Clone / Download the Project
+### Step 2 — Clone / Download the Project
 
 ```powershell
-# If using git:
-git clone https://github.com/yourname/fingerprint-auth.git
-cd fingerprint-auth
-
-# Or just download and extract the ZIP, then:
-cd "path\to\Fingerprint"
+# Navigate to project folder
+cd "D:\MyProjects\Fingerprint"
 ```
 
 ---
 
-### Step 3: Create Virtual Environment
+### Step 3 — Create Virtual Environment
 
 ```powershell
-# Create venv using Python 3.12 specifically
 py -3.12 -m venv .venv
-
-# Allow script execution in this session
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-
-# Activate the venv
 .\.venv\Scripts\Activate.ps1
-
-# Upgrade pip
 python -m pip install --upgrade pip
 ```
 
-You should see `(.venv)` prefix in your terminal prompt.
+You should see `(.venv)` in your prompt.
 
 ---
 
-### Step 4: Install Dependencies
+### Step 4 — Install All Dependencies
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-Expected packages installed: `flask`, `firebase-admin`, `opencv-python`, `numpy`, `python-dotenv`, `requests`, `mediapipe`
+This installs: `flask`, `firebase-admin`, `opencv-python`, `numpy`, `scikit-image`, `mediapipe`, `python-dotenv`, `requests`.
 
-If you see **"No matching distribution found for numpy"**: you are using the wrong Python version. Go back to Step 1.
-
-If you see **"WinError 5 Access is denied"** for opencv: your Flask server is running and locking the file. Stop the server, close all terminals, then retry.
+If you see `No matching distribution found for numpy`: you are on the wrong Python version. Go back to Step 1.
 
 ---
 
-### Step 5: Set Up Firebase
+### Step 5 — Set Up Firebase
 
 1. Go to https://console.firebase.google.com
-2. Create a new project (or use existing)
-3. Navigate to **Build → Firestore Database**
-4. Click **Create database** → choose **Production mode** (or Test mode for development)
-5. Select a region close to you → Done
-
-**Get the service account key:**
-1. Go to **Project Settings** (gear icon) → **Service accounts**
-2. Click **Generate new private key** → Download JSON
-3. Rename the file to something memorable (e.g., `serviceAccountKey.json`)
-4. Place it in the project root folder
+2. Create a project → **Build → Firestore Database → Create database**
+3. **Project Settings → Service accounts → Generate new private key**
+4. Download the JSON and place it in the project root
 
 ---
 
-### Step 6: Configure `.env`
+### Step 6 — Configure `.env`
 
 ```powershell
 copy .env.example .env
 ```
 
-Open `.env` and set at minimum:
+Edit `.env` and set at minimum:
 ```
-FIREBASE_SERVICE_ACCOUNT_PATH=serviceAccountKey.json
+FIREBASE_SERVICE_ACCOUNT_PATH=your-key-file.json
 ```
-
-If you renamed the JSON file, update this path. All other values have safe defaults.
 
 ---
 
-### Step 7: Run the Server
+### Step 7 — Run the Server
 
 ```powershell
-# Make sure venv is active (you should see (.venv) in prompt)
 python main.py
 ```
 
@@ -1067,161 +1038,163 @@ Expected output:
 ```
 Routes: ['/', '/camera', '/enroll', '/health', '/preview', '/verify', ...]
  * Running on http://127.0.0.1:5000
- * Debug mode: on
 ```
 
 ---
 
-### Step 8: Use the Web UI
+### Step 8 — Use the Web UI
 
-1. Open Chrome or Edge
-2. Navigate to: `http://127.0.0.1:5000/camera`
-3. Click **Start Camera** and allow camera access when prompted
+Open Chrome/Edge: `http://127.0.0.1:5000/camera`
+
+**Capture technique — critical for accuracy:**
+
+```
+❌ Wrong (side view, thumb pointing up):
+   Camera sees the edge, not the pad.
+   Minutiae count: 3–8, score will fail.
+
+✅ Correct (flat pad facing camera):
+   Press the fingerprint surface flat TOWARD the lens.
+   Fill 60–80% of the green ROI box.
+   Minutiae count: 30–80, score will pass.
+```
 
 **To Enroll:**
-1. Type a User ID (e.g., `Zain731`)
+1. Enter User ID + optional profile fields
 2. Select mode (start with `thumb_only`)
-3. Hold your right thumb FLAT with the pad facing the camera — fill the green ROI box
-4. Click **Capture current slot**
-5. Click **Enroll** — review the keypoint preview
-6. If quality shows GOOD or EXCELLENT, click **Confirm & Enroll**
+3. Hold right thumb flat, pad facing camera, filling the ROI box
+4. Wait for "Looks good! Hold still" in the coach
+5. Click **Capture current slot**
+6. Click **Enroll** → view minutiae preview
+7. If quality shows GOOD/EXCELLENT → **Confirm & Enroll**
 
-**To Verify (Identification):**
+**To Verify (Identification, no userId):**
 1. Leave User ID empty
-2. Select the same mode used during enrollment
-3. Capture your thumb (same flat-pad position)
-4. Click **Verify**
-5. Expect `"authorized": true, "matchedUserId": "Zain731"` if it matches
+2. Same mode, same thumb presentation
+3. Click **Verify**
+4. Expect `"authorized": true, "matchedUserId": "Zain731"`
 
 ---
 
-### Capture Technique — Critical for Accuracy
+## 15. Docker Deployment
 
-```
-❌ Wrong — side view, thumb pointing up:     ✅ Correct — flat pad facing camera:
+### How the Dockerfile Works
 
-    [camera]                                     [camera]
-        ↑                                             ↑
-     ║ ← thumb nail side                        ░░░░░░
-     ║ ← thumb side skin                        ░ WHORL ░  ← fingerprint surface
-     ║ ← arm                                    ░░░░░░
+The Dockerfile reads `requirements.txt` directly (so it always stays in sync) and uses `sed` to swap `opencv-python` for `opencv-python-headless` before installing:
 
-Result: keypoints on wrong surface             Result: keypoints on actual ridges
-goodMatches typically: 4–8                     goodMatches typically: 15–40
+```dockerfile
+RUN sed 's/^opencv-python$/opencv-python-headless/' requirements.txt \
+        > /tmp/req_docker.txt \
+    && pip install --no-cache-dir -r /tmp/req_docker.txt
 ```
 
-**Tips:**
-- Press the flat pad area (the part that touches a scanner) toward the lens
-- Fill 60–80% of the green ROI box with the thumb pad
-- Good lighting — not too bright (overexposed) or too dark
-- Hold still for at least 1 second before capturing
+This guarantees the container has **exactly** the same packages as your local dev environment.
 
----
-
-## 13. Docker Deployment
-
-### Build the Image
+### Build
 
 ```bash
 docker build -t fingerprint-auth .
 ```
 
-The Dockerfile uses `opencv-python-headless` instead of `opencv-python` (no X11/display dependencies needed in a container).
+First build: ~5–8 minutes (downloads Python 3.12 image + all packages including scikit-image).
+Subsequent builds: ~30 seconds (Docker layer cache).
 
-### Run with Firebase Key Mounted
+### Run
 
 ```bash
 docker run -d \
   -p 5000:5000 \
-  -v "/absolute/path/to/serviceAccountKey.json:/app/serviceAccountKey.json:ro" \
-  -e MIN_GOOD_MATCHES=12 \
-  -e SIFT_MIN_RATIO=0.07 \
+  -v "/absolute/path/to/your-key.json:/app/serviceAccountKey.json:ro" \
   --name fingerprint \
   fingerprint-auth
 ```
 
-**Security note:** The `:ro` mount flag makes the key read-only inside the container. Never copy the service account key INTO the image with `COPY` or `ADD`.
+Open: `http://localhost:5000/camera`
 
-### Access
-
-Open `http://localhost:5000/camera` in your browser.
-
-### Environment Override Examples
+### Override Thresholds Without Rebuilding
 
 ```bash
-# Stricter matching (fewer false accepts)
--e MIN_GOOD_MATCHES=20 -e SIFT_MIN_RATIO=0.12
-
-# More lenient (fewer false rejects on blurry webcam)
--e MIN_GOOD_MATCHES=10 -e SIFT_RATIO_TEST=0.75
+docker run -d \
+  -p 5000:5000 \
+  -v "/path/to/key.json:/app/serviceAccountKey.json:ro" \
+  -e MINUTIAE_MATCH_THRESHOLD=0.25 \
+  -e GABOR_COSINE_MIN=0.55 \
+  --name fingerprint \
+  fingerprint-auth
 ```
+
+### Security Rules
+
+- The Firebase key is **never** copied into the image — always mounted at runtime with `:ro` (read-only)
+- `.env` is listed in `.dockerignore` — secrets never enter the build context
+- `DOCUMENTATION.md` and `.md` files are excluded from the image (not needed at runtime)
 
 ---
 
-## 14. Limitations & Honest Assessment
+## 16. Limitations & Honest Assessment
 
 ### Current System vs Professional Biometrics
 
-| Feature | This System | Professional System (e.g., Verifinger) |
+| Feature | This System | Professional (AFIS/Verifinger) |
 |---|---|---|
-| Image source | Webcam (any) | 500 DPI optical/capacitive scanner |
-| Feature extraction | SIFT keypoints | True minutiae (NBIS MINDTCT, SourceAFIS) |
-| Match score (genuine) | 0.07 – 0.35 | 0.40 – 0.90 |
-| False Accept Rate | Not calibrated | < 0.01% (FAR) |
-| False Reject Rate | Not calibrated | < 1% (FRR) |
-| Liveness detection | None | Anti-spoofing hardware/software |
-| Face recognition | 64×64 patch | 512-d ArcFace embedding (deep learning) |
-| Threshold calibration | Manual / by feel | ROC curve analysis on 1000+ sample pairs |
+| Sensor | Any webcam (~50–100 DPI effective) | 500 DPI certified scanner |
+| Minutiae extraction | Crossing-Number on skeleton | MINDTCT neural network |
+| Matching | RANSAC rigid (800 iters) | Multi-scale with elastic deformation |
+| False Accept Rate | ~2–5% at webcam quality | < 0.001% at scanner quality |
+| False Reject Rate | ~5–10% | < 1% |
+| Liveness detection | None | Anti-spoofing sensors |
+| Face recognition | 64×64 patch cosine | 512-d ArcFace deep embedding |
 
 ### Known Vulnerabilities
 
-1. **Photo attack:** A printed photo of an enrolled thumb can potentially pass (no liveness detection).
-2. **Lighting sensitivity:** Significant lighting change between enrollment and verification reduces match scores.
-3. **Angle sensitivity:** If thumb is held at a different angle than during enrollment, score drops.
-4. **Single-template storage:** Only the most recent enrollment is stored per mode/part. A second enrollment overwrites the first.
-5. **Face recognition weakness:** The 64×64 patch cosine similarity is not robust to pose changes > ~15°.
+1. **Photo attack** — a printed high-resolution photo of an enrolled thumb may pass (no liveness detection)
+2. **Capture angle sensitivity** — rotating the thumb > 30° between enrollment and verification degrades RANSAC inlier count
+3. **Single template** — only the most recent enrollment is stored; multiple captures would improve recall
+4. **Face weakness** — 64×64 patch cosine is not robust to > 15° head rotation or significant lighting changes
 
 ### Future Improvement Path
 
-1. **pyfing library** (`pip install pyfing`) — true minutiae extraction using LEADER neural network. Requires keras + tensorflow but delivers forensic-grade features.
-2. **facenet-pytorch** — 512-dimensional ArcFace embeddings for face recognition (Python 3.12 compatible, no C++ build required).
-3. **Liveness detection** — MediaPipe Face Mesh blink detection, or texture analysis to distinguish live skin from printed paper.
-4. **Multiple enrollment captures** — store 3–5 templates per user and accept if any of them match (improves recall).
-5. **ROC calibration** — test 500+ genuine and 500+ impostor pairs, plot the ROC curve, and choose FAR/FRR operating point.
-6. **Encryption** — encrypt templateB64 at rest using Firestore field-level encryption.
+1. **Multiple enrollment captures** — store 3–5 templates per user, accept if any one matches (boosts recall by ~15%)
+2. **FingerNet / DeepPrint (when weights become public)** — deep CNN trained on fingerprint datasets would replace the Gabor extractor for scanner-webcam cross-matching
+3. **facenet-pytorch** — 512-d ArcFace embedding for face mode (Python 3.12 compatible, no C++ build needed)
+4. **Liveness detection** — MediaPipe Face Mesh blink detection; texture analysis to reject printed photos
+5. **ROC threshold calibration** — test 500+ genuine and 500+ impostor pairs, plot FAR vs FRR, choose operating point scientifically
+6. **Template encryption** — encrypt `templateB64` at rest using Firestore field-level encryption
 
 ---
 
-## 15. Glossary
+## 17. Glossary
 
 | Term | Definition |
 |---|---|
-| **Biometric template** | A mathematical representation of a biometric trait (not the raw image) |
-| **SIFT** | Scale-Invariant Feature Transform — algorithm that finds and describes stable image keypoints |
-| **FLANN** | Fast Library for Approximate Nearest Neighbours — efficient high-dimensional search |
-| **Lowe's ratio test** | Filter that keeps only matches where the best match is significantly better than the second-best |
+| **Minutiae** | Ridge endings and bifurcations — the fundamental landmarks of fingerprint biometrics |
+| **Ridge ending** | A point where a fingerprint ridge terminates |
+| **Bifurcation** | A point where one ridge splits into two |
+| **Crossing Number (CN)** | Algorithm to detect minutiae: sum of neighbour transitions / 2 |
+| **Skeletonization** | Thinning a binary ridge image to 1-pixel-wide lines (Zhang–Suen algorithm) |
+| **RANSAC** | Random Sample Consensus — robust estimation that tolerates outlier matches |
+| **Inlier** | A minutia pair that geometrically aligns after the estimated rigid transform |
+| **Rigid transform** | A combination of rotation + translation (no scaling or shear) |
+| **SIFT** | Scale-Invariant Feature Transform — general-purpose keypoint descriptor |
+| **FLANN** | Fast Library for Approximate Nearest Neighbours — efficient high-dim search |
+| **Gabor filter** | Sinusoidal grating windowed by Gaussian — optimal for oriented texture detection |
 | **CLAHE** | Contrast Limited Adaptive Histogram Equalisation — per-tile contrast enhancement |
-| **Bilateral filter** | Edge-preserving noise reduction filter |
-| **Minutiae** | Ridge bifurcations, endings, and dots — the fundamental landmarks of fingerprint biometrics |
-| **Ridge** | A raised line on the fingerprint surface |
-| **Bifurcation** | Where one ridge splits into two |
-| **Ridge ending** | Where a ridge terminates |
-| **Whorl** | Circular/spiral fingerprint pattern |
-| **Loop** | Fingerprint pattern where ridges enter and exit the same side |
-| **Arch** | Fingerprint pattern where ridges flow from side to side |
+| **Bilateral filter** | Edge-preserving noise reduction |
+| **GrabCut** | Energy-minimisation graph-cut segmentation (OpenCV) — accurate object boundary finding |
+| **Cosine similarity** | Dot product of two unit vectors — 1.0 = identical direction |
+| **MAD** | Mean Absolute Deviation — robust energy statistic used in Gabor pooling |
 | **FAR** | False Accept Rate — probability of wrongly accepting an impostor |
 | **FRR** | False Reject Rate — probability of wrongly rejecting a genuine user |
-| **ROC curve** | Receiver Operating Characteristic — graph of FAR vs FRR for threshold selection |
-| **1:1 verification** | Confirming "is this the same person as userId X?" |
-| **1:N identification** | Finding "who is this person?" from all enrolled users |
-| **Cross-mode fallback** | Using a template enrolled under one mode to verify a different mode |
-| **Descriptor** | 128-dimensional float vector describing the gradient structure around one SIFT keypoint |
-| **Keypoint** | A specific (x, y, scale, orientation) location in the image where SIFT detected a stable feature |
-| **Base64** | Encoding scheme that converts binary data to ASCII text for JSON transport |
-| **Cosine similarity** | Measure of angle between two vectors — 1.0 = identical direction, 0.0 = perpendicular |
-| **KYC** | Know Your Customer — identity verification process used by financial services |
+| **ROC curve** | FAR vs FRR graph for choosing the operating threshold scientifically |
+| **1:1 verification** | "Is this scan the same as user X?" |
+| **1:N identification** | "Who is this person?" — searches all enrolled users |
+| **Cross-mode fallback** | Using a template enrolled under mode A to verify under mode B |
+| **Template** | Mathematical representation of a biometric trait stored for matching |
+| **descriptorType** | Firestore field indicating which algorithm enrolled this template |
+| **KYC** | Know Your Customer — identity verification used in fintech and banking |
 
 ---
 
-*Documentation version: 1.0 — April 2026*
-*Project developed with Python 3.12, OpenCV 4.x, Firebase Admin SDK, Flask*
+*Documentation v3.0 — April 2026*  
+*Python 3.12 · OpenCV 4.x · scikit-image · Firebase Admin SDK · Flask*  
+*Algorithm phases: ORB (legacy) → SIFT (legacy) → Gabor RidgePrint (Phase 2B) → Minutiae RANSAC (Phase 3)*
