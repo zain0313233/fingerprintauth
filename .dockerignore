@@ -1,18 +1,35 @@
+# ── Python cache ──────────────────────────────────────────────────────────────
 .venv/
+venv/
 __pycache__/
 *.pyc
 *.pyo
 
-# Secrets — never bake into image
+# ── Secrets — NEVER bake into image, mount at runtime instead ─────────────────
 .env
 *-firebase-adminsdk-*.json
 serviceAccountKey.json
+*.pem
+*.p12
 
-# Dev / CI noise
+# ── Git ───────────────────────────────────────────────────────────────────────
 .git/
 .gitignore
+
+# ── IDE / OS noise ────────────────────────────────────────────────────────────
 .vscode/
 .idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
 *.log
+
+# ── Docs and dev-only files (not needed at runtime) ───────────────────────────
+DOCUMENTATION.md
 README.md
 client_test.py
+*.md

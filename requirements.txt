@@ -1,8 +1,26 @@
-# Use Python 3.12 or 3.13. Python 3.14 has no numpy/opencv wheels on Windows yet.
+# ── Python version ────────────────────────────────────────────────────────────
+# Use Python 3.12 (64-bit).
+# Python 3.14 has no numpy / opencv wheels yet.
+# Python 3.13 works but mediapipe wheels may lag a few weeks behind new releases.
+
+# ── Web framework ─────────────────────────────────────────────────────────────
 flask
+
+# ── Cloud database ────────────────────────────────────────────────────────────
 firebase-admin
+
+# ── Computer vision ───────────────────────────────────────────────────────────
+# Local dev: opencv-python (includes GUI libs)
+# Docker:    Dockerfile swaps this for opencv-python-headless automatically
 opencv-python
 numpy>=1.26,<3
+
+# ── Fingerprint processing — Phase 3 minutiae (skeletonization) ───────────────
+scikit-image
+
+# ── Hand / face landmark detection ───────────────────────────────────────────
+mediapipe
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
 python-dotenv
 requests
-mediapipe

@@ -88,18 +88,121 @@ def preprocess_image(image_bgr: np.ndarray) -> np.ndarray:
     return clahe.apply(denoised)
 
 
+def _coarse_skin_mask(image_bgr: np.ndarray) -> np.ndarray:
+    """Fast YCrCb skin detector used only to *seed* GrabCut.
+
+    Intentionally permissive (keeps more than needed) so GrabCut has enough
+    foreground hints.  The final clean boundary comes from GrabCut, not here.
+    """
+    ycrcb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(ycrcb, (0, 130, 80), (255, 175, 125))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return mask
+
+
+def remove_background(image_bgr: np.ndarray) -> np.ndarray:
+    """Remove background using GrabCut — the most accurate OpenCV segmentation.
+
+    GrabCut is an energy-minimisation graph-cut algorithm.  Unlike pure colour
+    thresholding it considers BOTH colour AND spatial continuity, so it finds
+    the precise object boundary even when skin colour bleeds into the background
+    or the background has skin-like patches.
+
+    Pipeline
+    ────────
+    1. Run a fast YCrCb skin detector to mark obvious skin pixels as
+       GC_PR_FGD (probable foreground) and everything else as GC_PR_BGD
+       (probable background).  The outermost 10-pixel border is always forced
+       to GC_BGD (definite background) — webcam images always have some border
+       that is pure background.
+
+    2. GrabCut iterates 5 times to refine the boundary using Gaussian mixture
+       models for foreground and background colour distributions.
+
+    3. Keep the largest connected foreground region (eliminates floating patches).
+
+    4. Fill the convex hull of the final contour so the thumb-pad centre is
+       never accidentally excluded.
+
+    5. Zero out all background pixels → pure black → SIFT finds zero keypoints
+       in the background because there is literally no gradient to detect.
+    """
+    h, w = image_bgr.shape[:2]
+
+    # ── seed mask from colour detector ───────────────────────────────────────
+    coarse = _coarse_skin_mask(image_bgr)
+
+    # np.full + boolean indexing guarantees a C-contiguous uint8 array.
+    # np.where with scalar arguments can return a non-contiguous view which
+    # causes cv2.grabCut to raise "buffer size must be a multiple of element size".
+    gc_mask = np.full(coarse.shape, cv2.GC_PR_BGD, dtype=np.uint8)
+    gc_mask[coarse > 0] = cv2.GC_PR_FGD
+
+    # Force a 10-px border to definite background (always true for webcam frames)
+    border = 10
+    gc_mask[:border, :] = cv2.GC_BGD
+    gc_mask[-border:, :] = cv2.GC_BGD
+    gc_mask[:, :border] = cv2.GC_BGD
+    gc_mask[:, -border:] = cv2.GC_BGD
+
+    # ── GrabCut refinement ────────────────────────────────────────────────────
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(image_bgr, gc_mask, None,
+                    bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+    except Exception:
+        # GrabCut can fail when the seed mask is almost entirely one class,
+        # or when the image has unusual dimensions/dtype.
+        # Fall back to the coarse colour mask in that case.
+        clean = image_bgr.copy()
+        clean[coarse == 0] = 0
+        return clean
+
+    # Pixels labelled GC_FGD or GC_PR_FGD are foreground
+    fg_mask = np.where(
+        (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+        np.uint8(255), np.uint8(0)
+    )
+
+    # ── keep only the largest region ─────────────────────────────────────────
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    if num_labels > 1:
+        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        fg_mask = np.where(labels == largest, np.uint8(255), np.uint8(0))
+
+    # ── convex hull fill ──────────────────────────────────────────────────────
+    contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        hull = cv2.convexHull(max(contours, key=cv2.contourArea))
+        cv2.drawContours(fg_mask, [hull], -1, 255, thickness=cv2.FILLED)
+
+    # ── apply mask ────────────────────────────────────────────────────────────
+    clean = image_bgr.copy()
+    clean[fg_mask == 0] = 0
+    return clean
+
+
 def extract_sift_descriptors(image_bgr: np.ndarray) -> np.ndarray:
     """Extract SIFT descriptors — float32, shape (N, 128).
 
+    Pipeline:
+      1. remove_background()  — zero out everything that is not skin.
+      2. preprocess_image()   — bilateral filter + CLAHE on the clean image.
+      3. SIFT on the result   — background is pure black (no gradient)
+                                so every detected keypoint is a ridge feature.
+
     Key parameter choices:
-      nfeatures=600        — more candidates than the old 500.
+      nfeatures=600          — more candidates than the old 500.
       contrastThreshold=0.02 — low threshold keeps weak-but-real ridge features.
-      edgeThreshold=10     — DEFAULT value; 15 was suppressing ridge-like keypoints
-                             (ridges are inherently edge-like structures).
-      nOctaveLayers=4      — extra octave layer improves multi-scale coverage of
-                             ridges that vary in width across the thumb.
+      edgeThreshold=10       — DEFAULT; 15 suppressed ridge-like keypoints.
+      nOctaveLayers=4        — extra octave improves multi-scale ridge coverage.
     """
-    processed = preprocess_image(image_bgr)
+    clean = remove_background(image_bgr)
+    processed = preprocess_image(clean)
     sift = cv2.SIFT_create(
         nfeatures=600,
         contrastThreshold=0.02,
@@ -123,15 +226,25 @@ def get_keypoint_preview(image_bgr: np.ndarray) -> dict:
       keypointCount — integer
       quality       — "poor" | "fair" | "good" | "excellent"
       advice        — human-readable guidance string
+
+    Only keypoints inside the skin mask are detected and drawn, so the preview
+    accurately reflects which features will actually be stored in the template.
+    The background is darkened to make it clear that those areas are excluded.
     """
-    processed = preprocess_image(image_bgr)
+    # Step 1 — remove background: thumb on pure black canvas
+    clean = remove_background(image_bgr)
+
+    # Step 2 — preprocess the clean thumb image
+    processed = preprocess_image(clean)
+
+    # Step 3 — SIFT on the background-free image (pure black = zero gradient = zero BG keypoints)
     sift = cv2.SIFT_create(
         nfeatures=600, contrastThreshold=0.02, edgeThreshold=10, nOctaveLayers=4
     )
     keypoints, _ = sift.detectAndCompute(processed, None)
     count = len(keypoints) if keypoints else 0
 
-    # Convert preprocessed gray to BGR so keypoint colours show up
+    # Convert preprocessed gray to BGR for drawing coloured circles
     preview_bgr = cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
 
     # Colour keypoints by strength: top-third green, mid-third yellow, bottom-third red
@@ -229,11 +342,21 @@ def decode_descriptors(descriptor_b64: str, rows: int, cols: int) -> np.ndarray:
     Auto-detects type by column count:
       cols == 32  → legacy ORB (uint8)
       cols == 128 → SIFT     (float32)
+
+    Raises a clear ValueError if the stored bytes don't match the saved
+    rows/cols — which can happen if a template was enrolled with an older
+    version of the code. Re-enrolling the user fixes it.
     """
     raw = base64.b64decode(descriptor_b64.encode("utf-8"))
-    if cols == 32:
-        return np.frombuffer(raw, dtype=np.uint8).reshape(rows, cols)
-    return np.frombuffer(raw, dtype=np.float32).reshape(rows, cols)
+    dtype = np.uint8 if cols == 32 else np.float32
+    expected = rows * cols * np.dtype(dtype).itemsize
+    if len(raw) != expected:
+        raise ValueError(
+            f"Stored template is corrupted or outdated "
+            f"(expected {expected} bytes for {rows}×{cols} {dtype.__name__}, "
+            f"got {len(raw)} bytes). Please re-enroll this user."
+        )
+    return np.frombuffer(raw, dtype=dtype).reshape(rows, cols)
 
 
 def compute_match_score(query_des: np.ndarray, enrolled_des: np.ndarray) -> Dict[str, float]:
@@ -365,6 +488,18 @@ def validate_part_image(part: str, image_bgr: np.ndarray) -> None:
             raise ValueError(f"{part} slot rejected: thumb area not visible enough.")
         if edge < 0.008:
             raise ValueError(f"{part} slot rejected: image too flat/blurred for thumb.")
+    elif "fingers" in part:
+        # Four-finger slap — 4 fingers flat side by side. More skin than a single thumb.
+        if skin < 0.10:
+            raise ValueError(
+                f"{part} slot rejected: fingers not visible. "
+                "Lay all 4 fingers flat, fill the frame, bright light."
+            )
+        if edge < 0.006:
+            raise ValueError(
+                f"{part} slot rejected: image too blurred for finger ridges. "
+                "Hold very still and ensure fingers are in sharp focus."
+            )
     elif "hand" in part:
         if skin < 0.10:
             raise ValueError(f"{part} slot rejected: hand area not visible enough.")

@@ -139,13 +139,13 @@ Verification uses **part-based cross-mode fallback**:
 
 ## 5) Mode requirements
 
-- `thumb_only`: `right_thumb` (ORB / keypoint-style match)
-- `both_thumbs`: `right_thumb`, `left_thumb`
-- `full_hand`: `right_thumb`, `left_thumb`, `right_hand`, `left_hand`
-- `face_only`: `face` (OpenCV **Haar** face detect + **64×64** normalized patch, cosine match; **no liveness**, weaker than deep models)
-- `thumb_and_face`: `right_thumb`, `face` (thumb ORB + face patch)
+| Mode | Parts captured | Description |
+|---|---|---|
+| `thumb_only` | `right_thumb` | Single right thumb |
+| `both_thumbs` | `right_thumb`, `left_thumb` | Both thumbs, one at a time |
+| `four_fingers` | `right_fingers`, `left_fingers` | 4 fingers of each hand flat together (slap scan style) |
 
-Face uses only **OpenCV** (already in `requirements.txt`). Tune `FACE_COSINE_MIN` in `.env` (default **`0.82`**; raise if you get false accepts, lower if legitimate matches fail).
+All modes use **RidgePrint (Gabor)** descriptors — no face recognition, no full-palm scan.
 
 Right/left enforcement for hand/thumb slots uses **MediaPipe Hands**:
 - `right_thumb`, `right_hand` -> must detect **Right** hand
