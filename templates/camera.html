@@ -191,6 +191,41 @@
     .vr-header.reject .vr-label { color: #ff6b6b; }
     .vr-meta  { font-size: 0.75rem; color: var(--muted); margin-top: 0.15rem; }
     .pm-score-row { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.25rem; }
+    /* Profile form section */
+    .profile-section {
+      margin: 0.6rem 0 0.9rem;
+      padding: 0.85rem 1rem;
+      background: #0c1520;
+      border: 1px solid #1e2d3d;
+      border-radius: 10px;
+    }
+    .profile-section h3 {
+      font-size: 0.8rem; font-weight: 600; color: var(--muted);
+      letter-spacing: 0.08em; text-transform: uppercase; margin: 0 0 0.7rem;
+    }
+    .profile-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.5rem 0.75rem;
+    }
+    .profile-grid .full { grid-column: 1 / -1; }
+    .profile-grid label { font-size: 0.75rem; }
+    .profile-grid input,
+    .profile-grid select { font-size: 0.82rem; padding: 0.38rem 0.6rem; }
+    /* Profile card inside verify modal */
+    .vr-profile {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+      gap: 0.45rem 0.75rem;
+      background: #0c1520;
+      border: 1px solid #1e2d3d;
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      margin-bottom: 0.9rem;
+    }
+    .vr-profile-field { display: flex; flex-direction: column; gap: 0.1rem; }
+    .vr-profile-field .pf-label { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; }
+    .vr-profile-field .pf-value { font-size: 0.9rem; font-weight: 600; color: var(--text); }
   </style>
 </head>
 <body>
@@ -201,8 +236,40 @@
   </p>
 
   <div class="card">
-    <label for="userId">User ID (only for Enroll — Verify without ID searches enrolled users for this mode)</label>
-    <input id="userId" type="text" placeholder="Enroll: e.g. zain1234 · Verify: leave empty" autocomplete="off" />
+    <label for="userId">User ID (required for Enroll — leave empty on Verify to search all users)</label>
+    <input id="userId" type="text" placeholder="e.g. zain1234" autocomplete="off" />
+
+    <!-- Profile fields — filled during Enroll; ignored on Verify -->
+    <div class="profile-section">
+      <h3>Profile details (for enrollment)</h3>
+      <div class="profile-grid">
+        <div class="full">
+          <label for="profName">Full Name</label>
+          <input id="profName" type="text" placeholder="e.g. Zain Ahmad" autocomplete="name" />
+        </div>
+        <div>
+          <label for="profEmail">Email</label>
+          <input id="profEmail" type="email" placeholder="you@example.com" autocomplete="email" />
+        </div>
+        <div>
+          <label for="profPhone">Phone</label>
+          <input id="profPhone" type="tel" placeholder="+923001234567" autocomplete="tel" />
+        </div>
+        <div>
+          <label for="profAge">Age</label>
+          <input id="profAge" type="number" min="1" max="120" placeholder="25" />
+        </div>
+        <div>
+          <label for="profGender">Gender</label>
+          <select id="profGender">
+            <option value="">— select —</option>
+            <option value="Male">Male</option>
+            <option value="Female">Female</option>
+            <option value="Other">Other</option>
+          </select>
+        </div>
+      </div>
+    </div>
 
     <label for="mode">Mode</label>
     <select id="mode">
@@ -927,7 +994,24 @@
           : "Confirm & Enroll";
         pmConfirmBtn.style.background = anyPoor ? "var(--warn)" : "";
 
-        pendingEnrollPayload = { userId, mode: modeEl.value, images: { ...captured } };
+        // Collect profile fields (only non-empty values are sent)
+        const profileFields = {};
+        const pName   = document.getElementById("profName").value.trim();
+        const pEmail  = document.getElementById("profEmail").value.trim();
+        const pPhone  = document.getElementById("profPhone").value.trim();
+        const pAge    = document.getElementById("profAge").value.trim();
+        const pGender = document.getElementById("profGender").value;
+        if (pName)   profileFields.name   = pName;
+        if (pEmail)  profileFields.email  = pEmail;
+        if (pPhone)  profileFields.phone  = pPhone;
+        if (pAge)    profileFields.age    = parseInt(pAge, 10);
+        if (pGender) profileFields.gender = pGender;
+
+        pendingEnrollPayload = {
+          userId, mode: modeEl.value,
+          images: { ...captured },
+          ...profileFields,
+        };
         setStatus("Preview ready. Check the ridge points then confirm or retake.");
         previewModal.classList.add("open");
 
@@ -973,14 +1057,27 @@
           vrLabel = ambiguous ? "AMBIGUOUS" : "REJECTED";
           vrMeta  = res.reason || (ambiguous ? "Multiple candidates — be more specific." : "Fingerprint did not match.");
         }
-        vrDiv.innerHTML = `
-          <div class="vr-header ${vrClass}">
-            <span class="vr-icon">${vrIcon}</span>
-            <div>
-              <div class="vr-label">${vrLabel}</div>
-              <div class="vr-meta">${vrMeta}</div>
-            </div>
-          </div>`;
+        // Profile card (only shown when authorized and profile data exists)
+        const prof = res.profile || {};
+        const profFields = [
+          { label: "Name",   value: prof.name   || null },
+          { label: "Email",  value: prof.email  || null },
+          { label: "Phone",  value: prof.phone  || null },
+          { label: "Age",    value: prof.age    != null ? prof.age + " yrs" : null },
+          { label: "Gender", value: prof.gender || null },
+        ].filter(f => f.value);
+        const profHTML = profFields.length
+          ? `<div class="vr-profile">${profFields.map(f =>
+              `<div class="vr-profile-field"><span class="pf-label">${f.label}</span><span class="pf-value">${f.value}</span></div>`
+            ).join("")}</div>`
+          : "";
+
+        vrDiv.innerHTML =
+          `<div class="vr-header ${vrClass}">` +
+            `<span class="vr-icon">${vrIcon}</span>` +
+            `<div><div class="vr-label">${vrLabel}</div><div class="vr-meta">${vrMeta}</div></div>` +
+          `</div>` +
+          profHTML;
 
         // Per-slot minutiae images with match details
         const previews    = res.previews || {};

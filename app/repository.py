@@ -3,6 +3,30 @@ from typing import Dict, List
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 
+_PROFILE_FIELDS = ("name", "email", "phone", "age", "gender")
+
+
+def save_user_profile(db, user_id: str, profile: Dict) -> None:
+    """Merge name/email/phone/age/gender into the users/{userId} document.
+
+    Called during enrollment.  Uses merge=True so existing biometric metadata
+    (userId field written by save_template) is never overwritten.
+    Unknown keys are silently ignored — only whitelisted fields are stored.
+    """
+    clean = {k: v for k, v in profile.items() if k in _PROFILE_FIELDS and v not in (None, "")}
+    if clean:
+        db.collection("users").document(user_id).set(clean, merge=True)
+
+
+def load_user_profile(db, user_id: str) -> Dict:
+    """Return profile fields for a user, or an empty dict if not found."""
+    doc = db.collection("users").document(user_id).get()
+    if not doc.exists:
+        return {}
+    data = doc.to_dict() or {}
+    return {k: data[k] for k in _PROFILE_FIELDS if k in data}
+
+
 def save_template(
     db,
     user_id: str,

@@ -29,7 +29,9 @@ from app.repository import (
     load_all_templates_for_mode,
     load_templates,
     load_templates_any_mode,
+    load_user_profile,
     save_template,
+    save_user_profile,
 )
 
 
@@ -160,10 +162,13 @@ def _verify_images_against_templates(
     return authorized, match_details, total_good
 
 
-def enroll_user(db, user_id: str, mode: str, images: Dict[str, str]) -> Dict:
+def enroll_user(db, user_id: str, mode: str, images: Dict[str, str], profile: Dict = None) -> Dict:
     validate_mode(mode)
     required_parts = REQUIRED_PARTS_BY_MODE[mode]
     validate_images_payload(images, required_parts)
+
+    if profile:
+        save_user_profile(db, user_id, profile)
 
     stored_parts = []
     for part in required_parts:
@@ -218,15 +223,17 @@ def verify_user(db, user_id: str, mode: str, images: Dict[str, str]) -> Dict:
         template_by_part, required_parts, images
     )
     matched_parts = sum(1 for p in required_parts if match_details[p]["matched"])
+    profile = load_user_profile(db, user_id)
     return {
-        "status": "verified",
-        "userId": user_id,
-        "mode": mode,
-        "authorized": authorized,
+        "status":         "verified",
+        "userId":         user_id,
+        "mode":           mode,
+        "authorized":     authorized,
         "identification": False,
-        "matchedParts": matched_parts,
-        "requiredParts": len(required_parts),
-        "details": match_details,
+        "matchedParts":   matched_parts,
+        "requiredParts":  len(required_parts),
+        "details":        match_details,
+        "profile":        profile,
     }
 
 
@@ -297,22 +304,22 @@ def identify_user(db, mode: str, images: Dict[str, str]) -> Dict:
 
     winners.sort(key=lambda x: -x[1])
     best_uid, best_score, best_details = winners[0]
-    ambiguous = (
-        len(winners) > 1 and winners[1][1] >= best_score * 0.95
-    )
+    ambiguous = len(winners) > 1 and winners[1][1] >= best_score * 0.95
     matched_parts = sum(1 for p in required_parts if best_details[p]["matched"])
+    profile = load_user_profile(db, best_uid)
 
     return {
-        "status": "verified",
-        "mode": mode,
-        "authorized": True,
+        "status":         "verified",
+        "mode":           mode,
+        "authorized":     True,
         "identification": True,
-        "matchedUserId": best_uid,
-        "ambiguous": ambiguous,
-        "scoreHint": best_score,
-        "matchedParts": matched_parts,
-        "requiredParts": len(required_parts),
-        "details": best_details,
+        "matchedUserId":  best_uid,
+        "ambiguous":      ambiguous,
+        "scoreHint":      best_score,
+        "matchedParts":   matched_parts,
+        "requiredParts":  len(required_parts),
+        "details":        best_details,
+        "profile":        profile,
         "message": (
             "Matched enrolled user."
             + (" Multiple users were close — treat as low confidence." if ambiguous else "")

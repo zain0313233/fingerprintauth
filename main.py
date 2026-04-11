@@ -60,14 +60,19 @@ def enroll():
     import traceback
     payload = request.get_json(silent=True) or {}
     user_id = payload.get("userId")
-    mode = payload.get("mode")
-    images = payload.get("images", {})
+    mode    = payload.get("mode")
+    images  = payload.get("images", {})
+
+    # Collect optional profile fields — only store non-empty values.
+    profile = {k: payload.get(k) for k in ("name", "email", "phone", "age", "gender")}
+    profile = {k: v for k, v in profile.items() if v not in (None, "")}
 
     if not user_id or not mode:
         return jsonify({"error": "userId and mode are required"}), 400
 
     try:
-        result = enroll_user(db, user_id=user_id, mode=mode, images=images)
+        result = enroll_user(db, user_id=user_id, mode=mode, images=images,
+                             profile=profile or None)
         return jsonify(result), 200
     except ValueError as exc:
         app.logger.error("ENROLL ValueError:\n%s", traceback.format_exc())
